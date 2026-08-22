@@ -27,11 +27,13 @@ TIMERS_FENCED=0
 TIMER_STATE_LABEL=
 KEEP_TIMERS_FENCED_ON_EXIT=0
 MIGRATION_DRAIN_SECONDS=${MIGRATION_DRAIN_SECONDS:-60}
+FTFU1_MAX_RESUMABLE_INVOCATIONS=${FTFU1_MAX_RESUMABLE_INVOCATIONS:-12}
 
 log() { echo "[ft-fu-1] $*" >&2; }
 die() { echo "[ft-fu-1] STOP: $*" >&2; exit 2; }
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
+[[ "$FTFU1_MAX_RESUMABLE_INVOCATIONS" =~ ^[1-9][0-9]*$ && "$FTFU1_MAX_RESUMABLE_INVOCATIONS" -ge 6 && "$FTFU1_MAX_RESUMABLE_INVOCATIONS" -le 24 ]] || die 'FTFU1_MAX_RESUMABLE_INVOCATIONS must be an integer from 6 to 24'
 emit() {
   local name=$1 tmp
   [[ ! -e "$E/$name" ]] || die "refusing to overwrite $E/$name"
@@ -269,14 +271,14 @@ forward_to_completion() {
   local attempt label rc
   apply_receipts_have_cas migrate-post && die 'forward evidence root contains a CAS-conflict receipt; start a fresh evidence root'
   forward_readback_complete && return 0
-  for attempt in 1 2 3 4 5; do
+  for ((attempt=1; attempt<=FTFU1_MAX_RESUMABLE_INVOCATIONS; attempt++)); do
     if migration_complete "forward-$attempt"; then
       revalidate_runner migrate-readback
       forward_readback_complete && return 0
       die 'forward migration marked complete in apply receipt but readback marker missing'
     fi
   done
-  for attempt in 1 2 3 4 5; do
+  for ((attempt=1; attempt<=FTFU1_MAX_RESUMABLE_INVOCATIONS; attempt++)); do
     forward_label_used "$attempt" && continue
     label="forward-$attempt"
     if revalidate_runner migrate-apply "$label"; then :; else rc=$?; [[ $rc == 3 ]] && continue; return "$rc"; fi
@@ -286,18 +288,18 @@ forward_to_completion() {
       die 'forward migration finished but readback marker missing'
     fi
   done
-  die 'forward revalidation remained incomplete after five resumable invocations'
+  die "forward revalidation remained incomplete after $FTFU1_MAX_RESUMABLE_INVOCATIONS resumable invocations"
 }
 native_tail_to_completion() {
   local attempt label rc
   apply_receipts_have_cas native-post && die 'native-tail evidence root contains a CAS-conflict receipt; start a fresh evidence root'
   [[ -f $E/native-tail-readback.txt ]] && return 0
-  for attempt in 1 2 3 4 5; do
+  for ((attempt=1; attempt<=FTFU1_MAX_RESUMABLE_INVOCATIONS; attempt++)); do
     label="native-$attempt"
     [[ -e $E/native-post-apply-$label.json ]] && continue
     if revalidate_runner migrate-native-tail-rollback "$label"; then return 0; else rc=$?; [[ $rc == 3 ]] || return "$rc"; fi
   done
-  die 'native-v3 tail rollback remained incomplete after five resumable invocations'
+  die "native-v3 tail rollback remained incomplete after $FTFU1_MAX_RESUMABLE_INVOCATIONS resumable invocations"
 }
 catalog_sync_preview() { bskyops_env "$BSKYOPS" ecosystem catalog-sync-packet --source-root "$1/config/newsflows/catalogs" --deployed-root "$DEPLOYED_CATALOG_ROOT" --json; }
 catalog_sync_apply() { bskyops_env "$BSKYOPS" ecosystem catalog-sync-apply --source-root "$1/config/newsflows/catalogs" --deployed-root "$DEPLOYED_CATALOG_ROOT" --confirm-live-host-catalog-sync --json; }
@@ -314,7 +316,7 @@ cmd_preflight() {
   # deliberately not bound until the catalog switch makes new writes v3.
   revalidate_runner migrate-prepare
   gate_v2_engagement_projection engagement-v2-projection-preflight "$(date -u -d '12 hours ago' +%Y-%m-%dT%H:%M:%S.000Z)"
-  { echo "generated_at=$(ts)"; echo "source_sha=$SOURCE_SHA"; echo "source_catalog_sha256=$SOURCE_CATALOG_SHA"; echo "rollback_source_sha=$ROLLBACK_SOURCE_SHA"; echo "rollback_catalog_sha256=$ROLLBACK_CATALOG_SHA"; echo "packet_source_sha=$PACKET_SOURCE_SHA"; echo "feedgen_runtime_sha=$FEEDGEN_SHA"; echo "feedgen_image=$EXPECTED_IMAGE"; echo "packet_sha256=$PACKET_SHA"; echo "runner_sha256=$EXPECTED_RUNNER_SHA"; echo "since_main=$SINCE_MAIN"; echo "since_be=$SINCE_BE"; echo "since_engagement=$SINCE_ENGAGEMENT"; echo "migration_drain_seconds=$MIGRATION_DRAIN_SECONDS"; echo "rkeys=$RKEYS"; echo "tool_refs=$EXPECTED_TOOL_REFS"; } | emit bindings.txt
+  { echo "generated_at=$(ts)"; echo "source_sha=$SOURCE_SHA"; echo "source_catalog_sha256=$SOURCE_CATALOG_SHA"; echo "rollback_source_sha=$ROLLBACK_SOURCE_SHA"; echo "rollback_catalog_sha256=$ROLLBACK_CATALOG_SHA"; echo "packet_source_sha=$PACKET_SOURCE_SHA"; echo "feedgen_runtime_sha=$FEEDGEN_SHA"; echo "feedgen_image=$EXPECTED_IMAGE"; echo "packet_sha256=$PACKET_SHA"; echo "runner_sha256=$EXPECTED_RUNNER_SHA"; echo "since_main=$SINCE_MAIN"; echo "since_be=$SINCE_BE"; echo "since_engagement=$SINCE_ENGAGEMENT"; echo "migration_drain_seconds=$MIGRATION_DRAIN_SECONDS"; echo "max_resumable_invocations=$FTFU1_MAX_RESUMABLE_INVOCATIONS"; echo "rkeys=$RKEYS"; echo "tool_refs=$EXPECTED_TOOL_REFS"; } | emit bindings.txt
 }
 cmd_preview() {
   assert_bindings

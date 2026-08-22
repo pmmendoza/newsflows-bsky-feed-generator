@@ -37,6 +37,8 @@ must "j.science_eligible!==true||v.semantic_incompatible!==0"
 must 'response_sha256:crypto.createHash'
 ! grep -Fq -- 'emit "$name.json" <"$response"' "$packet"
 must 'forward_to_completion'
+must 'FTFU1_MAX_RESUMABLE_INVOCATIONS=${FTFU1_MAX_RESUMABLE_INVOCATIONS:-12}'
+must 'max_resumable_invocations=$FTFU1_MAX_RESUMABLE_INVOCATIONS'
 must "grep -Fxq 'status=complete'"
 must 'stable_marker_sha256=$stable_sha'
 must '"$REVALIDATE" "$@"'
@@ -152,6 +154,31 @@ grep -Fxq 'forward-2' "$tmp/resume-evidence/coordinator-labels.txt"
 grep -Fxq 'readback' "$tmp/resume-evidence/coordinator-labels.txt"
 [[ -s "$tmp/resume-evidence/migrate-post-apply-forward-2.json" ]]
 [[ -s "$tmp/resume-evidence/migrate-readback-1.txt" ]]
+
+# A bounded ceiling may continue an existing evidence root past five labels;
+# it must preserve all prior receipts and never probe a seventh label.
+mkdir "$tmp/ceiling-evidence"
+for attempt in 1 2 3 4 5; do
+  printf '{"revalidation":{"complete":false,"skipped_cas":0}}\n' >"$tmp/ceiling-evidence/migrate-post-apply-forward-$attempt.json"
+done
+printf 'fixture=ceiling\n' >"$tmp/ceiling-evidence/migrate-stable-population.txt"
+ceiling_first_sha=$(sha256sum "$tmp/ceiling-evidence/migrate-post-apply-forward-1.json" | cut -d' ' -f1)
+PATH="$tmp/runtime-mock:$PATH" FTFU1_TEST_MODE=1 FTFU1_MAX_RESUMABLE_INVOCATIONS=6 E="$tmp/ceiling-evidence" \
+  SOURCE_ROOT="$tmp/packet-tree" SOURCE_SHA="$packet_tree_sha" SOURCE_CATALOG_SHA="$hex64" \
+  ROLLBACK_SOURCE_ROOT="$tmp/packet-tree" ROLLBACK_SOURCE_SHA="$packet_tree_sha" ROLLBACK_CATALOG_SHA="$hex64" \
+  TREE="$tmp/resume-tree" PACKET_SOURCE_SHA="$resume_tree_sha" FEEDGEN_SHA="$runtime_sha" \
+  EXPECTED_DIST_SHA="$hex64" EXPECTED_CT_SHA="$hex64" EXPECTED_IMAGE_CT_SHA="$hex64" EXPECTED_IMAGE=fixture \
+  EXPECTED_TOOL_REFS=x EXPECTED_RUNNER_SHA="$hex64" EXPECTED_REVALIDATE_RUNNER_SHA="$hex64" BSR_EFFECTIVE_CONFIG_JSON=x \
+  PACKET_PATH="$packet" PACKET_SHA="$hex64" SINCE_MAIN=2026-08-18T00:00:00.000Z \
+  SINCE_BE=2026-08-11T00:00:00.000Z SINCE_ENGAGEMENT=2026-08-11T00:00:00.000Z \
+  bash "$packet" test-forward-resume
+grep -Fxq 'forward-6' "$tmp/ceiling-evidence/coordinator-labels.txt"
+[[ ! -e "$tmp/ceiling-evidence/migrate-post-apply-forward-7.json" ]]
+[[ $(sha256sum "$tmp/ceiling-evidence/migrate-post-apply-forward-1.json" | cut -d' ' -f1) == "$ceiling_first_sha" ]]
+for invalid in 5 25 nope; do
+  set +e; FTFU1_TEST_MODE=1 FTFU1_MAX_RESUMABLE_INVOCATIONS="$invalid" bash "$packet" test-forward-resume >/dev/null 2>&1; invalid_rc=$?; set -e
+  [[ $invalid_rc == 2 ]]
+done
 
 # A CAS-conflict receipt is terminal for this evidence root: no forward-2.
 mkdir -p "$tmp/cas-terminal-evidence"
