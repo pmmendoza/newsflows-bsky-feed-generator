@@ -24,7 +24,6 @@ import { getRankerPriorityServingStatus } from '../algos/ranker-priority-helper'
 import { assessEngagementScienceEligibility } from '../util/engagement-time-contract'
 import {
   CONTENT_TIME_VALIDATOR_VERSION,
-  contentTimeProjectionMarkerSql,
   contentTimeSupportedSql,
   effectiveContentTimeSql,
   isSupportedContentTimeVersion,
@@ -1358,30 +1357,28 @@ export default function registerMonitorEndpoints(server: Server, ctx: AppContext
             ) p`
           : sql`post p`
 
-      const engagementEventTime = contentTime ? effectiveContentTimeSql('e', contractVersion, true) : sql`e."createdAt"`
-      const postEventTime = contentTime ? effectiveContentTimeSql('p', contractVersion, false) : sql`p."createdAt"`
+      const engagementEventTime = contentTime ? effectiveContentTimeSql('e', contractVersion) : sql`e."createdAt"`
+      const postEventTime = contentTime ? effectiveContentTimeSql('p', contractVersion) : sql`p."createdAt"`
       const engagementWindowTime = validityCohort ? sql`e."indexedAt"` : engagementEventTime
       const postWindowTime = validityCohort ? sql`p."indexedAt"` : postEventTime
       const engagementStatus = responseSource
         ? sql`'legacy_unknown'`
-        : contentTime && contractVersion === 'newsflows-content-time/v3'
-          ? sql`CASE WHEN ${contentTimeSupportedSql('e', contractVersion, true)} THEN 'source_valid' ELSE e.content_time_status END`
-          : sql`e.content_time_status`
+        : sql`e.content_time_status`
       const postStatus = responseSource ? sql`'legacy_unknown'` : sql`p.content_time_status`
       const engagementValidator = responseSource ? sql`NULL` : sql`e.content_time_validator_version`
       const postValidator = responseSource ? sql`NULL` : sql`p.content_time_validator_version`
-      const engagementProjection = responseSource ? sql`NULL` : contentTime ? contentTimeProjectionMarkerSql('e', contractVersion) : sql`NULL`
+      const engagementProjection = sql`NULL`
       const postProjection = sql`NULL`
-      const engagementSemanticIncompatible = responseSource || !contentTime ? sql<boolean>`false` : semanticIncompatibleContentTimeSql('e', contractVersion, true)
-      const postSemanticIncompatible = responseSource || !contentTime ? sql<boolean>`false` : semanticIncompatibleContentTimeSql('p', contractVersion, false)
-      const engagementContractEligible = !contentTime ? sql<boolean>`true` : contentTimeSupportedSql('e', contractVersion, true)
-      const postContractEligible = !contentTime ? sql<boolean>`true` : contentTimeSupportedSql('p', contractVersion, false)
+      const engagementSemanticIncompatible = responseSource || !contentTime ? sql<boolean>`false` : semanticIncompatibleContentTimeSql('e', contractVersion)
+      const postSemanticIncompatible = responseSource || !contentTime ? sql<boolean>`false` : semanticIncompatibleContentTimeSql('p', contractVersion)
+      const engagementContractEligible = !contentTime ? sql<boolean>`true` : contentTimeSupportedSql('e', contractVersion)
+      const postContractEligible = !contentTime ? sql<boolean>`true` : contentTimeSupportedSql('p', contractVersion)
       const engagementEligible = !contentTime || validityCohort
         ? sql<boolean>`true`
-        : contentTimeSupportedSql('e', contractVersion, true)
+        : contentTimeSupportedSql('e', contractVersion)
       const postEligible = !contentTime || validityCohort
         ? sql<boolean>`true`
-        : contentTimeSupportedSql('p', contractVersion, false)
+        : contentTimeSupportedSql('p', contractVersion)
       const engagementWindowFilter = validityCohort || !contentTime
         ? sql<boolean>`${engagementWindowTime} >= ${since} AND ${engagementWindowTime} < ${until}`
         : sql<boolean>`(${engagementWindowTime})::timestamptz >= ${since}::timestamptz AND (${engagementWindowTime})::timestamptz < ${until}::timestamptz`

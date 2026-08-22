@@ -116,7 +116,7 @@ check(monitorSource.includes(".where('feed_id', '=', feedId)"), 'science export 
 check(monitorSource.includes('? [feedClock.publisher_did]'), 'feed-scoped export must use the selected publisher population')
 check(monitorSource.includes("content_time_status = 'source_valid'"), 'content-time science export must exclude invalid events')
 check(monitorSource.includes('denominator_clock'), 'science export must declare its bounded validity denominator')
-check(monitorSource.includes('v2_future_to_indexed_at'), 'v3 engagement export must expose its bounded v2 future projection')
+check(!monitorSource.includes('contentTimeProjectionMarkerSql'), 'v3 engagement export must not project historical v2 future rows')
 check(monitorSource.includes("science_ineligible_reason = 'semantic_incompatible'"), 'semantic incompatibility must be explicit evidence')
 
 console.log('engagement time contract tests passed')

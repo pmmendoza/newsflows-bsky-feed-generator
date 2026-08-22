@@ -8,9 +8,6 @@ type Scenario = {
   contract: string
   numerator: number
   denominator: number
-  projected: number
-  projectedV3Valid: number
-  projectedV3Invalid: number
   semanticIncompatible: number
 }
 
@@ -23,9 +20,6 @@ async function main() {
     contract: 'newsflows-content-time/v2',
     numerator: 80,
     denominator: 100,
-    projected: 0,
-    projectedV3Valid: 2,
-    projectedV3Invalid: 1,
     semanticIncompatible: 0,
   }
   const queries: string[] = []
@@ -49,9 +43,9 @@ async function main() {
           source_invalid: scenario.denominator - scenario.numerator,
           legacy_unknown: 0,
           validator_version_mismatch: 0,
-          projected_v2_future: scenario.projected,
-          projected_v3_to_v2_valid: scenario.projectedV3Valid,
-          projected_v3_to_v2_invalid: scenario.projectedV3Invalid,
+          projected_v2_future: 0,
+          projected_v3_to_v2_valid: 0,
+          projected_v3_to_v2_invalid: 0,
           semantic_incompatible: scenario.semanticIncompatible,
         }] }
       }
@@ -82,7 +76,6 @@ async function main() {
     check(response.ok && payload.science_eligible === true, 'valid active contract must be science eligible')
     check(payload.time_clock === 'content_time_v1', 'response must use canonical clock enum')
     check(payload.validity.numerator === 80 && payload.validity.denominator === 100, 'validity counts must be explicit')
-    check(payload.validity.projected_v3_to_v2_valid === 2 && payload.validity.projected_v3_to_v2_invalid === 1, 'v2 rollback projection evidence must be explicit and raw-free')
     check(!JSON.stringify(payload).includes('created_at_source_raw'), 'raw provenance must never leave the export')
     const v2EventQuery = queries.find((text) => text.includes('p0.* FROM post p0'))
     check(v2EventQuery !== undefined && v2EventQuery.includes('OFFSET 0'), 'v2 publisher comment query must narrow by publisher before contract filtering')
@@ -95,11 +88,6 @@ async function main() {
     payload = await response.json()
     check(response.ok && payload.science_eligible === true, 'v3 active contract must be science eligible')
     check(payload.content_time_contract_version === 'newsflows-content-time/v3', 'v3 contract version reflected in response')
-    scenario.projected = 2
-    response = await fetch(base + query, { headers })
-    payload = await response.json()
-    check(payload.science_eligible === true && payload.validity.projected_v2_future === 2, 'bounded v2 future engagement projection remains eligible and is counted')
-    scenario.projected = 0
     scenario.semanticIncompatible = 1
     response = await fetch(base + query, { headers })
     payload = await response.json()
@@ -142,8 +130,7 @@ async function main() {
     const validityQuery = queries.find((text) => text.includes('FROM candidates'))
     check(validityQuery !== undefined && validityQuery.includes('e."indexedAt"') && validityQuery.includes('p."indexedAt"'), 'validity denominator must use bounded receipt time')
     check(!validityQuery.includes('e."indexedAt")::timestamptz >=') && !validityQuery.includes('p."indexedAt")::timestamptz >='), 'validity receipt-time bounds must not cast indexed columns')
-    check(validityQuery.includes('v3_to_v2_source_valid') && validityQuery.includes('v3_to_v2_source_invalid'), 'v2 validity SQL must report both projection outcomes')
-    check(validityQuery.includes('created_at_source_raw') && validityQuery.includes("interval '1 millisecond'"), 'v2 projection must recompute the policy-bound future-skew limit from stored raw provenance and receipt time')
+    check(!validityQuery.includes('created_at_source_raw'), 'future-only v3 must not reconstruct or project historical source times')
     const receiptQuery = queries.find((text) => text.includes('e."createdAt" AS created_at'))
     check(receiptQuery !== undefined && receiptQuery.includes('p."createdAt" AS created_at'), 'transitional export must query receipt time')
     check(!receiptQuery.includes('"createdAt")::timestamptz'), 'receipt-time bounds must not cast indexed columns')
