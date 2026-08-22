@@ -27,6 +27,7 @@ TIMERS_FENCED=0
 TIMER_STATE_LABEL=
 KEEP_TIMERS_FENCED_ON_EXIT=0
 MIGRATION_DRAIN_SECONDS=${MIGRATION_DRAIN_SECONDS:-60}
+MIGRATION_TAIL_STABILITY_SECONDS=${MIGRATION_TAIL_STABILITY_SECONDS:-5}
 FTFU1_MAX_RESUMABLE_INVOCATIONS=${FTFU1_MAX_RESUMABLE_INVOCATIONS:-12}
 
 log() { echo "[ft-fu-1] $*" >&2; }
@@ -34,6 +35,7 @@ die() { echo "[ft-fu-1] STOP: $*" >&2; exit 2; }
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 [[ "$FTFU1_MAX_RESUMABLE_INVOCATIONS" =~ ^[1-9][0-9]*$ && "$FTFU1_MAX_RESUMABLE_INVOCATIONS" -ge 6 && "$FTFU1_MAX_RESUMABLE_INVOCATIONS" -le 24 ]] || die 'FTFU1_MAX_RESUMABLE_INVOCATIONS must be an integer from 6 to 24'
+[[ "$MIGRATION_TAIL_STABILITY_SECONDS" =~ ^[0-9]+$ && ( ${FTFU1_TEST_MODE:-0} == 1 || "$MIGRATION_TAIL_STABILITY_SECONDS" -ge 5 ) ]] || die 'MIGRATION_TAIL_STABILITY_SECONDS must be at least 5 in production'
 emit() {
   local name=$1 tmp
   [[ ! -e "$E/$name" ]] || die "refusing to overwrite $E/$name"
@@ -237,7 +239,7 @@ NODE
 }
 revalidate_runner() {
   EXPECTED_SHA=$PACKET_SOURCE_SHA EXPECTED_DIST_SHA256=$EXPECTED_DIST_SHA EXPECTED_CT_SHA256=$EXPECTED_CT_SHA EXPECTED_IMAGE_CT_SHA256=$EXPECTED_IMAGE_CT_SHA \
-    FROM_VERSION=$V2 TO_VERSION=$V3 IMG=$IMG RUNNER=container MIGRATION_DRAIN_SECONDS=$MIGRATION_DRAIN_SECONDS \
+    FROM_VERSION=$V2 TO_VERSION=$V3 IMG=$IMG RUNNER=container MIGRATION_DRAIN_SECONDS=$MIGRATION_DRAIN_SECONDS MIGRATION_TAIL_STABILITY_SECONDS=$MIGRATION_TAIL_STABILITY_SECONDS \
     ALLOW_FTFU1_OVERLAP_NORMALIZATION="${ALLOW_FTFU1_OVERLAP_NORMALIZATION:-0}" "$REVALIDATE" "$@"
 }
 migration_complete() {
@@ -316,7 +318,7 @@ cmd_preflight() {
   # deliberately not bound until the catalog switch makes new writes v3.
   revalidate_runner migrate-prepare
   gate_v2_engagement_projection engagement-v2-projection-preflight "$(date -u -d '12 hours ago' +%Y-%m-%dT%H:%M:%S.000Z)"
-  { echo "generated_at=$(ts)"; echo "source_sha=$SOURCE_SHA"; echo "source_catalog_sha256=$SOURCE_CATALOG_SHA"; echo "rollback_source_sha=$ROLLBACK_SOURCE_SHA"; echo "rollback_catalog_sha256=$ROLLBACK_CATALOG_SHA"; echo "packet_source_sha=$PACKET_SOURCE_SHA"; echo "feedgen_runtime_sha=$FEEDGEN_SHA"; echo "feedgen_image=$EXPECTED_IMAGE"; echo "packet_sha256=$PACKET_SHA"; echo "runner_sha256=$EXPECTED_RUNNER_SHA"; echo "since_main=$SINCE_MAIN"; echo "since_be=$SINCE_BE"; echo "since_engagement=$SINCE_ENGAGEMENT"; echo "migration_drain_seconds=$MIGRATION_DRAIN_SECONDS"; echo "max_resumable_invocations=$FTFU1_MAX_RESUMABLE_INVOCATIONS"; echo "rkeys=$RKEYS"; echo "tool_refs=$EXPECTED_TOOL_REFS"; } | emit bindings.txt
+  { echo "generated_at=$(ts)"; echo "source_sha=$SOURCE_SHA"; echo "source_catalog_sha256=$SOURCE_CATALOG_SHA"; echo "rollback_source_sha=$ROLLBACK_SOURCE_SHA"; echo "rollback_catalog_sha256=$ROLLBACK_CATALOG_SHA"; echo "packet_source_sha=$PACKET_SOURCE_SHA"; echo "feedgen_runtime_sha=$FEEDGEN_SHA"; echo "feedgen_image=$EXPECTED_IMAGE"; echo "packet_sha256=$PACKET_SHA"; echo "runner_sha256=$EXPECTED_RUNNER_SHA"; echo "since_main=$SINCE_MAIN"; echo "since_be=$SINCE_BE"; echo "since_engagement=$SINCE_ENGAGEMENT"; echo "migration_drain_seconds=$MIGRATION_DRAIN_SECONDS"; echo "migration_tail_stability_seconds=$MIGRATION_TAIL_STABILITY_SECONDS"; echo "max_resumable_invocations=$FTFU1_MAX_RESUMABLE_INVOCATIONS"; echo "rkeys=$RKEYS"; echo "tool_refs=$EXPECTED_TOOL_REFS"; } | emit bindings.txt
 }
 cmd_preview() {
   assert_bindings
@@ -340,7 +342,7 @@ cmd_apply() {
   revalidate_runner migrate-native-tail-plan
   revalidate_runner migrate-freeze
   forward_to_completion
-  { echo '01 catalog-sync forward'; echo '02 feedgen sync packet gate'; echo '03 exact-six bulk v2->v3'; echo '04 drain and bind stable v2 semantic-delta population'; echo '05 affected post rows'; echo '06 engagement projection (no historical writes)'; } | emit apply-order.txt
+  { echo '01 catalog-sync forward'; echo '02 feedgen sync packet gate'; echo '03 exact-six bulk v2->v3'; echo '04 drain and bind exact stable in-flight v2 tail'; echo '05 bind bounded v2 semantic-delta population including any semantic tail rows'; echo '06 affected post rows; compatible tail remains unchanged'; echo '07 engagement projection (no historical writes)'; } | emit apply-order.txt
   complete_timer_window
 }
 cmd_revalidate() {

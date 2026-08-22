@@ -136,6 +136,7 @@ EXTRA_CELLS=(createdat_extra createdat_unchanged)   # pre-registered, not tool o
 IR_DID="${IR_DID:-did:plc:vzmnljt7otfbbgrmachtefxh}"
 EXPECTED_CONTRACT_ROWS="${EXPECTED_CONTRACT_ROWS:-6}"
 MIGRATION_DRAIN_SECONDS="${MIGRATION_DRAIN_SECONDS:-60}"
+MIGRATION_TAIL_STABILITY_SECONDS="${MIGRATION_TAIL_STABILITY_SECONDS:-5}"
 PREREG_POST="${PREREG_POST:-}"; PREREG_IR="${PREREG_IR:-}"
 
 log() { echo "[packet] $*" >&2; }
@@ -542,7 +543,7 @@ migration_cutoff_sql() { # <target> -> index-probe max FROM, min TO, exclusive c
   table=$(migration_target_table "$target"); since=$(migration_target_since "$target")
   from_predicate=$(migration_semantic_predicate "$FROM_VERSION"); to_predicate=$(migration_semantic_predicate "$TO_VERSION")
   cutoff_expr="coalesce(min_to,to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))"
-  [[ ! -s "$E/activation-floor.txt" ]] || cutoff_expr="'$(catalog_commit_floor)'"
+  [[ ! -s "$E/activation-floor.txt" ]] || cutoff_expr="'$(inflight_tail_cutoff)'"
   cat <<SQL
 WITH bounds AS (
   SELECT
@@ -593,14 +594,109 @@ catalog_commit_floor() {
   [[ "$floor" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$ ]] || die 'catalog commit floor receipt is missing or malformed'
   echo "$floor"
 }
+inflight_tail_stability_receipt() { # <first raw-free snapshot> <second raw-free snapshot>
+  local first=$1 second=$2 rows semantic compatible digest
+  for f in "$first" "$second"; do
+    awk -F'|' 'NF!=3 || $1 !~ /^[0-9a-f]{64}$/ || $2 !~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$/ || ($3!="semantic" && $3!="compatible") {exit 1}' "$f" || die 'in-flight tail snapshot is malformed'
+    [[ $(LC_ALL=C sort -u "$f" | sha256sum | cut -d' ' -f1) == $(sha256sum "$f" | cut -d' ' -f1) ]] || die 'in-flight tail snapshot is not canonical sorted unique evidence'
+  done
+  cmp -s "$first" "$second" || die 'in-flight v2 tail changed during the stability observation; stale producer may still be active'
+  rows=$(wc -l <"$second" | tr -d ' '); semantic=$(awk -F'|' '$3=="semantic"{n++}END{print n+0}' "$second"); compatible=$((rows-semantic)); digest=$(sha256sum "$second" | cut -d' ' -f1)
+  printf 'rows=%s\nsemantic_rows=%s\ncompatible_rows=%s\nsnapshot_sha256=%s\n' "$rows" "$semantic" "$compatible" "$digest"
+}
+inflight_tail_marker() { echo "$E/migrate-inflight-tail.txt"; }
+inflight_tail_field() {
+  local key=$1 value; value=$(awk -v k="$key" '$0 ~ ("^" k "="){sub("^" k "=","");print}' "$(inflight_tail_marker)" 2>/dev/null || true)
+  [[ -n "$value" ]] || die "in-flight tail marker field $key is missing"
+  echo "$value"
+}
+inflight_tail_cutoff() {
+  local cutoff; cutoff=$(inflight_tail_field cutoff)
+  [[ "$cutoff" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$ ]] || die 'in-flight tail cutoff is malformed'
+  echo "$cutoff"
+}
+inflight_tail_snapshot_sql() { # <floor> [exclusive cutoff]
+  local floor=$1 cutoff=${2:-} upper="" predicate
+  [[ -z "$cutoff" ]] || upper=" AND \"indexedAt\"<'$cutoff'"
+  predicate=$(migration_semantic_predicate "$FROM_VERSION")
+  echo "SELECT uri,to_char(\"indexedAt\"::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),CASE WHEN ($predicate) THEN 'semantic' ELSE 'compatible' END FROM public.post WHERE content_time_validator_version='$FROM_VERSION' AND \"indexedAt\">='$floor'$upper ORDER BY \"indexedAt\",1;"
+}
+inflight_tail_identity_sql() { # <floor> <exclusive cutoff>
+  echo "SELECT uri,to_char(\"indexedAt\"::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') FROM public.post WHERE \"indexedAt\">='$1' AND \"indexedAt\"<'$2' ORDER BY \"indexedAt\",1;"
+}
+hash_inflight_identities() { node -e 'const c=require("crypto"),s=require("fs").readFileSync(0,"utf8").trimEnd();if(s)for(const l of s.split("\n")){const p=l.split("|");p[0]=c.createHash("sha256").update(p[0]).digest("hex");console.log(p.join("|"))}'; }
+write_inflight_tail_snapshot() { psql_ro -t -c "$(inflight_tail_snapshot_sql "$2" "${3:-}")" | sed '/^$/d' | hash_inflight_identities >"$1"; }
+write_inflight_tail_identities() { psql_ro -t -c "$(inflight_tail_identity_sql "$2" "$3")" | sed '/^$/d' | hash_inflight_identities >"$1"; }
+emit_zero_migration_preview() {
+  local -a keys; read -r -a keys <<<"$(migration_outcomes "$FROM_VERSION" "$TO_VERSION")"
+  node -e 'const c={};for(const k of process.argv.slice(1))c[k]=0;console.log(JSON.stringify({preview:{scanned:0,truncated:false,counts:c}}))' "${keys[@]}" | emit migrate-inflight-tail-preview.json
+}
+bind_inflight_tail() {
+  local floor first second receipt rows semantic compatible cutoff identities f preview_sha cells tmp
+  if [[ -e $(inflight_tail_marker) ]]; then assert_inflight_tail_bound pending; return; fi
+  floor=$(catalog_commit_floor); first=$(mktemp); second=$(mktemp); tmp=$(mktemp)
+  write_inflight_tail_snapshot "$first" "$floor"
+  sleep "$MIGRATION_TAIL_STABILITY_SECONDS"
+  write_inflight_tail_snapshot "$second" "$floor"
+  receipt=$(inflight_tail_stability_receipt "$first" "$second")
+  rows=$(awk -F= '$1=="rows"{print $2}' <<<"$receipt"); semantic=$(awk -F= '$1=="semantic_rows"{print $2}' <<<"$receipt"); compatible=$(awk -F= '$1=="compatible_rows"{print $2}' <<<"$receipt")
+  emit migrate-inflight-tail-first.tsv <"$first"; emit migrate-inflight-tail.tsv <"$second"
+  if (( rows == 0 )); then cutoff=$floor
+  else
+    cutoff=$(psql_ro -t -c "SELECT to_char((max(\"indexedAt\"::timestamptz)+interval '1 millisecond') AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') FROM public.post WHERE content_time_validator_version='$FROM_VERSION' AND \"indexedAt\">='$floor';")
+  fi
+  [[ "$cutoff" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$ && ( "$cutoff" == "$floor" || "$cutoff" > "$floor" ) ]] || die 'in-flight tail cutoff derivation failed'
+  write_inflight_tail_identities "$tmp" "$floor" "$cutoff"
+  [[ $(wc -l <"$tmp" | tr -d ' ') == "$rows" ]] || die 'native v3 or another post overlaps the exact in-flight v2 tail window'
+  emit migrate-inflight-tail-identities.tsv <"$tmp"; identities=$(sha256sum "$tmp" | cut -d' ' -f1)
+  if (( rows == 0 )); then emit_zero_migration_preview; f="$E/migrate-inflight-tail-preview.json"
+  else
+    f=$(MIGRATION_SINCE_OVERRIDE="$floor" migration_preview_one migrate-inflight-tail-preview post "$FROM_VERSION" "$TO_VERSION" "" "" "$cutoff")
+  fi
+  cells=$(migration_cells "$f"); gate_migration_preview "$f" "$cells" 'in-flight tail'
+  [[ $(jsonq "$f" preview.scanned) == "$semantic" ]] || die 'in-flight tail semantic preview does not match its exact classified identities'
+  preview_sha=$(sha256sum "$f" | cut -d' ' -f1)
+  { echo "catalog_commit_floor=$floor"; echo "cutoff=$cutoff"; echo "stability_seconds=$MIGRATION_TAIL_STABILITY_SECONDS"; printf '%s\n' "$receipt"; echo "identities_sha256=$identities"; echo "preview_sha256=$preview_sha"; echo "outcome_cells=$cells"; } | emit "$(basename "$(inflight_tail_marker)")"
+  rm -f "$first" "$second" "$tmp"
+}
+assert_inflight_tail_artifacts() {
+  local marker snapshot identities preview expected actual rows semantic compatible
+  marker=$(inflight_tail_marker); snapshot="$E/migrate-inflight-tail.tsv"; identities="$E/migrate-inflight-tail-identities.tsv"; preview="$E/migrate-inflight-tail-preview.json"
+  for f in "$marker" "$snapshot" "$identities" "$preview"; do [[ -s "$f" || ( "$f" == "$snapshot" && -e "$f" ) || ( "$f" == "$identities" && -e "$f" ) ]] || die "in-flight tail artifact missing: $(basename "$f")"; done
+  expected=$(inflight_tail_field snapshot_sha256); actual=$(sha256sum "$snapshot" | cut -d' ' -f1); [[ "$expected" == "$actual" ]] || die 'in-flight tail snapshot hash differs'
+  expected=$(inflight_tail_field identities_sha256); actual=$(sha256sum "$identities" | cut -d' ' -f1); [[ "$expected" == "$actual" ]] || die 'in-flight tail identity hash differs'
+  expected=$(inflight_tail_field preview_sha256); actual=$(sha256sum "$preview" | cut -d' ' -f1); [[ "$expected" == "$actual" ]] || die 'in-flight tail preview hash differs'
+  [[ $(inflight_tail_field catalog_commit_floor) == "$(catalog_commit_floor)" ]] || die 'in-flight tail catalog floor binding differs'
+  [[ $(inflight_tail_field stability_seconds) == "$MIGRATION_TAIL_STABILITY_SECONDS" ]] || die 'in-flight tail stability interval binding differs'
+  rows=$(inflight_tail_field rows); semantic=$(inflight_tail_field semantic_rows); compatible=$(inflight_tail_field compatible_rows)
+  [[ "$rows" =~ ^[0-9]+$ && "$semantic" =~ ^[0-9]+$ && "$compatible" =~ ^[0-9]+$ && $((semantic+compatible)) == "$rows" ]] || die 'in-flight tail denominator accounting is malformed'
+  [[ $(jsonq "$preview" preview.scanned) == "$semantic" && $(migration_cells "$preview") == "$(inflight_tail_field outcome_cells)" ]] || die 'in-flight tail outcome accounting differs'
+}
+assert_inflight_tail_bound() { # pending | forward-complete | rollback-pending | rollback-complete
+  local mode=$1 floor cutoff identities current_snapshot compatible_expected compatible_current semantic_now late rows
+  case "$mode" in pending|forward-complete|rollback-pending|rollback-complete) :;; *) die 'unknown in-flight tail assertion mode';; esac
+  assert_inflight_tail_artifacts; floor=$(catalog_commit_floor); cutoff=$(inflight_tail_cutoff); identities=$(mktemp); current_snapshot=$(mktemp); compatible_expected=$(mktemp); compatible_current=$(mktemp)
+  write_inflight_tail_identities "$identities" "$floor" "$cutoff"
+  cmp -s "$identities" "$E/migrate-inflight-tail-identities.tsv" || { rm -f "$identities" "$current_snapshot" "$compatible_expected" "$compatible_current"; die 'exact in-flight tail identities changed or a native v3 row entered its window'; }
+  write_inflight_tail_snapshot "$current_snapshot" "$floor" "$cutoff"
+  awk -F'|' '$3=="compatible"' "$E/migrate-inflight-tail.tsv" >"$compatible_expected"; awk -F'|' '$3=="compatible"' "$current_snapshot" >"$compatible_current"
+  cmp -s "$compatible_expected" "$compatible_current" || { rm -f "$identities" "$current_snapshot" "$compatible_expected" "$compatible_current"; die 'compatible in-flight v2 tail rows changed'; }
+  semantic_now=$(awk -F'|' '$3=="semantic"{n++}END{print n+0}' "$current_snapshot"); rows=$(inflight_tail_field semantic_rows); (( semantic_now <= rows )) || die 'in-flight semantic v2 tail grew beyond its exact bound'
+  if [[ "$mode" == pending || "$mode" == forward-complete ]]; then
+    late=$(psql_ro -t -c "SELECT count(*) FROM public.post WHERE content_time_validator_version='$FROM_VERSION' AND \"indexedAt\">='$cutoff';")
+    [[ "$late" == 0 ]] || die "continued stale producer wrote $late $FROM_VERSION rows at/after the in-flight tail cutoff $cutoff"
+  fi
+  [[ "$mode" == pending || "$mode" == rollback-complete || "$semantic_now" == 0 ]] || die 'semantic in-flight v2 tail is not fully migrated'
+  if [[ "$mode" == rollback-complete ]]; then
+    cmp -s "$current_snapshot" "$E/migrate-inflight-tail.tsv" || die 'rollback did not restore the exact in-flight v2 tail'
+  fi
+  rm -f "$identities" "$current_snapshot" "$compatible_expected" "$compatible_current"
+}
 assert_no_late_v2_rows() { # <target>
-  local target=$1 table floor rows
+  local target=$1
+  [[ "$target" == post ]] || die "unsupported in-flight tail target $target"
   assert_active_catalog_version "$TO_VERSION"
-  table=$(migration_target_table "$target")
-  floor=$(catalog_commit_floor)
-  rows=$(psql_ro -t -c "SELECT count(*) FROM public.$table WHERE content_time_validator_version='$FROM_VERSION' AND \"indexedAt\">='$floor';")
-  [[ "$rows" =~ ^[0-9]+$ ]] || die "$target late $FROM_VERSION query failed"
-  [[ "$rows" == 0 ]] || die "$target has $rows $FROM_VERSION rows at/after catalog commit floor $floor"
+  assert_inflight_tail_bound pending
 }
 migration_scope_sql() { # <target> [exclusive cutoff]
   local target=$1 cutoff=${2:-} table since upper=""
@@ -653,6 +749,8 @@ assert_stable_population_bound() {
   done
   f=$(migration_ir_preview_file); [[ -s "$f" ]] || die "stable population artifact missing: $(basename "$f")"
   expected=$(awk -F= '$1=="ir_prereg_sha256"{print $2}' "$E/migrate-stable-population.txt"); actual=$(migration_cells "$f" | sha256sum | cut -d' ' -f1); [[ -n "$expected" && "$actual" == "$expected" ]] || die 'IR stable prereg hash differs'
+  assert_inflight_tail_artifacts
+  expected=$(awk -F= '$1=="tail_marker_sha256"{print $2}' "$E/migrate-stable-population.txt"); actual=$(sha256sum "$(inflight_tail_marker)" | cut -d' ' -f1); [[ "$expected" == "$actual" ]] || die 'stable population in-flight tail marker hash differs'
 }
 gate_migration_preview() { # <file> <spec> <label> [from] [to]
   local file=$1 spec=$2 label=$3 from=${4:-$FROM_VERSION} to=${5:-$TO_VERSION} outcomes key expected actual sum=0 scanned aux1 aux2
@@ -714,10 +812,12 @@ validate_migration_inputs() {
   assert_migration_transition
   local bound; for bound in "$SINCE_MAIN" "$SINCE_BE" "$SINCE_ENGAGEMENT"; do [[ "$bound" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$ ]] || die "migration bound must be ISO-8601 with milliseconds and Z: $bound"; done
   [[ "$MIGRATION_DRAIN_SECONDS" =~ ^[0-9]+$ ]] || die 'MIGRATION_DRAIN_SECONDS must be a non-negative integer'
+  [[ "$MIGRATION_TAIL_STABILITY_SECONDS" =~ ^[0-9]+$ ]] || die 'MIGRATION_TAIL_STABILITY_SECONDS must be a non-negative integer'
   [[ ${FTFU1_TEST_MODE:-0} == 1 || $MIGRATION_DRAIN_SECONDS -ge 60 ]] || die 'MIGRATION_DRAIN_SECONDS must be at least 60 in production'
+  [[ ${FTFU1_TEST_MODE:-0} == 1 || $MIGRATION_TAIL_STABILITY_SECONDS -ge 5 ]] || die 'MIGRATION_TAIL_STABILITY_SECONDS must be at least 5 in production'
 }
 emit_migration_source_set() {
-  { echo "generated_at=$(ts)"; echo "migration_transition=$FROM_VERSION->$TO_VERSION"; echo "since_main=$SINCE_MAIN"; echo "since_be=$SINCE_BE"; echo "since_engagement=$SINCE_ENGAGEMENT"; echo "migration_drain_seconds=$MIGRATION_DRAIN_SECONDS"; echo "source_sha=$EXPECTED_SHA"; echo "packet_sha256=$PACKET_SHA"; echo "expected_tool_refs=$EXPECTED_TOOL_REFS"; echo "ir_did_sha256=$(printf %s "$IR_DID" | sha256sum | cut -d' ' -f1)"; } | emit migrate-source-set.txt
+  { echo "generated_at=$(ts)"; echo "migration_transition=$FROM_VERSION->$TO_VERSION"; echo "since_main=$SINCE_MAIN"; echo "since_be=$SINCE_BE"; echo "since_engagement=$SINCE_ENGAGEMENT"; echo "migration_drain_seconds=$MIGRATION_DRAIN_SECONDS"; echo "migration_tail_stability_seconds=$MIGRATION_TAIL_STABILITY_SECONDS"; echo "source_sha=$EXPECTED_SHA"; echo "packet_sha256=$PACKET_SHA"; echo "expected_tool_refs=$EXPECTED_TOOL_REFS"; echo "ir_did_sha256=$(printf %s "$IR_DID" | sha256sum | cut -d' ' -f1)"; } | emit migrate-source-set.txt
 }
 cmd_migrate_prepare() {
   validate_migration_inputs
@@ -752,6 +852,7 @@ cmd_migrate_freeze() {
   local attempt=1 target table since f rows spec cutoff ir_changed ir_restored ir_total
   while [[ -e "$E/migrate-freeze-post-cutoff-$attempt.txt" ]]; do attempt=$((attempt+1)); done
   sleep "$MIGRATION_DRAIN_SECONDS"
+  bind_inflight_tail
   for target in $(migration_targets); do
     migration_derive_cutoff "$target" "$attempt"
   done
@@ -778,7 +879,7 @@ cmd_migrate_freeze() {
   ir_changed=$(jsonq "$f" preview.scanned); ir_restored=$(jsonq "$f" preview.counts.gt_5m_restored); ir_total=$(migration_ir_total_denominator "$cutoff")
   [[ "$ir_changed" =~ ^[0-9]+$ && "$ir_restored" =~ ^[0-9]+$ && "$ir_total" =~ ^[0-9]+$ ]] || die 'IR migration metrics are malformed'
   (( ir_restored <= ir_changed && ir_changed <= ir_total )) || die 'IR migration metrics violate restored <= semantic-changed <= total denominator'
-  { echo "attempt=$attempt"; echo "drain_seconds=$MIGRATION_DRAIN_SECONDS"; echo "max_preview_rows=$MIGRATION_MAX_PREVIEW_ROWS"; for target in $(migration_targets); do cutoff=$(migration_cutoff_field "$(migration_cutoff_file "$target" "$attempt")" cutoff); echo "${target}_cutoff=$cutoff"; echo "${target}_rows=$(jsonq "$E/migrate-freeze-$target-preview-$attempt.json" preview.scanned)"; echo "${target}_preview_sha256=$(sha256sum "$E/migrate-freeze-$target-preview-$attempt.json" | cut -d' ' -f1)"; done; echo "ir_prereg_sha256=$(migration_cells "$f" | sha256sum | cut -d' ' -f1)"; echo "ir_semantic_changed=$ir_changed"; echo "ir_restored_valid=$ir_restored"; echo "ir_total_denominator=$ir_total"; } | emit migrate-stable-population.txt
+  { echo "attempt=$attempt"; echo "drain_seconds=$MIGRATION_DRAIN_SECONDS"; echo "tail_marker_sha256=$(sha256sum "$(inflight_tail_marker)" | cut -d' ' -f1)"; echo "max_preview_rows=$MIGRATION_MAX_PREVIEW_ROWS"; for target in $(migration_targets); do cutoff=$(migration_cutoff_field "$(migration_cutoff_file "$target" "$attempt")" cutoff); echo "${target}_cutoff=$cutoff"; echo "${target}_rows=$(jsonq "$E/migrate-freeze-$target-preview-$attempt.json" preview.scanned)"; echo "${target}_preview_sha256=$(sha256sum "$E/migrate-freeze-$target-preview-$attempt.json" | cut -d' ' -f1)"; done; echo "ir_prereg_sha256=$(migration_cells "$f" | sha256sum | cut -d' ' -f1)"; echo "ir_semantic_changed=$ir_changed"; echo "ir_restored_valid=$ir_restored"; echo "ir_total_denominator=$ir_total"; } | emit migrate-stable-population.txt
   assert_stable_population_bound
   log "stable post-switch v2 population bound (attempt $attempt)"
 }
@@ -895,6 +996,15 @@ rollback_remaining_spec() {
     cells+="$key=$((total-applied)),"
   done
   echo "${cells%,}"
+}
+forward_realized_rows() { # <target>
+  local applied converged; applied=$(migration_applied_value "$1" revalidation.updated); converged=$(migration_converged_value migrate "$1" producer_converged_rows)
+  echo $((applied+converged))
+}
+assert_rollback_preview_matches_forward() { # <target> <rollback preview>
+  local target=$1 preview=$2 scanned realized
+  scanned=$(jsonq "$preview" preview.scanned); realized=$(forward_realized_rows "$target")
+  [[ "$scanned" =~ ^[0-9]+$ && "$scanned" == "$realized" ]] || die "$target rollback preview rows=$scanned but realized forward changes=$realized"
 }
 rollback_remaining_rows() {
   local target=$1 total applied
@@ -1174,25 +1284,28 @@ cmd_migrate_readback() {
     [[ "$after_in" =~ ^[0-9]+$ ]] || die "$target after_in count missing or malformed"
     [[ $((before_in-after_in)) == "$rows" ]] || die "$target migration changed a row outside the exact in-horizon snapshot"
     assert_active_catalog_version "$TO_VERSION"
-    assert_no_late_v2_rows "$target"
+    assert_inflight_tail_bound forward-complete
     if grep -Eq '=[1-9][0-9]*$' <<<"$candidate"; then printf '%s\n' "$candidate" | emit "migrate-$target-convergence-readback-$attempt.txt"; fi
   done
-  { echo 'status=complete'; echo "transition=$FROM_VERSION->$TO_VERSION"; echo "stable_marker_sha256=$(sha256sum "$E/migrate-stable-population.txt" | cut -d' ' -f1)"; for target in $(migration_targets); do echo "$target rows=$(awk -F= -v k="${target}_rows" '$1==k{print $2}' "$E/migrate-stable-population.txt")"; done; echo "ir_semantic_changed=$(awk -F= '$1=="ir_semantic_changed"{print $2}' "$E/migrate-stable-population.txt")"; echo "ir_restored_valid=$(awk -F= '$1=="ir_restored_valid"{print $2}' "$E/migrate-stable-population.txt")"; echo "ir_total_denominator=$(awk -F= '$1=="ir_total_denominator"{print $2}' "$E/migrate-stable-population.txt")"; } | emit "migrate-readback-$attempt.txt"
+  { echo 'status=complete'; echo "transition=$FROM_VERSION->$TO_VERSION"; echo "stable_marker_sha256=$(sha256sum "$E/migrate-stable-population.txt" | cut -d' ' -f1)"; for target in $(migration_targets); do echo "$target rows=$(awk -F= -v k="${target}_rows" '$1==k{print $2}' "$E/migrate-stable-population.txt")"; done; echo "inflight_tail_rows=$(inflight_tail_field rows)"; echo "inflight_tail_semantic_rows=$(inflight_tail_field semantic_rows)"; echo "inflight_tail_compatible_rows=$(inflight_tail_field compatible_rows)"; echo "ir_semantic_changed=$(awk -F= '$1=="ir_semantic_changed"{print $2}' "$E/migrate-stable-population.txt")"; echo "ir_restored_valid=$(awk -F= '$1=="ir_restored_valid"{print $2}' "$E/migrate-stable-population.txt")"; echo "ir_total_denominator=$(awk -F= '$1=="ir_total_denominator"{print $2}' "$E/migrate-stable-population.txt")"; } | emit "migrate-readback-$attempt.txt"
 }
 cmd_migrate_rollback() { # dry-run | apply <label> [max-batches]
-  local mode=${1:?dry-run|apply} label=${2:-rollback} maxb=${3:-} target f spec rows updated skipped key expected actual cutoff before_in after_in incomplete=0 attempt=1
+  local mode=${1:?dry-run|apply} label=${2:-rollback} maxb=${3:-} target f spec rows restored_rows updated skipped key expected actual cutoff before_in after_in incomplete=0 attempt=1
   assert_migration_transition
   case "$mode" in
     dry-run)
-      assert_stable_population_bound
+      assert_active_catalog_version "$TO_VERSION"; assert_stable_population_bound
+      assert_inflight_tail_bound forward-complete
       for target in $(migration_targets); do
         f=$(migration_preview_one "rollback-$target-preview" "$target" "$TO_VERSION" "$FROM_VERSION")
         spec=$(migration_cells "$f" "$TO_VERSION" "$FROM_VERSION"); gate_migration_preview "$f" "$spec" "$target rollback" "$TO_VERSION" "$FROM_VERSION"
+        assert_rollback_preview_matches_forward "$target" "$f"
         rows=$(awk -F= -v k="${target}_rows" '$1==k{print $2}' "$E/migrate-stable-population.txt")
         [[ "$(jsonq "$f" preview.scanned)" =~ ^[0-9]+$ && "$(jsonq "$f" preview.scanned)" -le "$rows" ]] || die "$target rollback preview exceeds the stable bounded cohort"
       done;;
     apply)
       assert_tree; assert_active_catalog_version "$FROM_VERSION"; assert_stable_population_bound
+      assert_inflight_tail_bound rollback-pending
       for target in $(migration_targets); do
         [[ -s "$E/rollback-$target-preview.json" ]] || die "$target rollback dry-run receipt missing"
         spec=$(rollback_remaining_spec "$target"); rows=$(rollback_remaining_rows "$target")
@@ -1208,8 +1321,8 @@ cmd_migrate_rollback() { # dry-run | apply <label> [max-batches]
       for target in $(migration_targets); do
         f=$(migration_preview_one "rollback-$target-preview-after-$attempt" "$target" "$TO_VERSION" "$FROM_VERSION")
         [[ "$(jsonq "$f" preview.truncated)" == false && "$(jsonq "$f" preview.scanned)" == 0 ]] || die "$target reverse migration incomplete"
-        rows=$(awk -F= -v k="${target}_rows" '$1==k{print $2}' "$E/migrate-stable-population.txt")
-        updated=$(migration_receipt_value rollback "$target" revalidation.updated); [[ "$updated" == "$rows" ]] || die "$target rollback updated=$updated but stable denominator=$rows"
+        rows=$(jsonq "$E/rollback-$target-preview.json" preview.scanned); restored_rows=$(awk -F= -v k="${target}_rows" '$1==k{print $2}' "$E/migrate-stable-population.txt")
+        updated=$(migration_receipt_value rollback "$target" revalidation.updated); [[ "$updated" == "$rows" ]] || die "$target rollback updated=$updated but realized forward bound=$rows"
         skipped=$(migration_receipt_value rollback "$target" revalidation.skipped_cas); [[ "$skipped" == 0 ]] || die "$target rollback recorded skipped_cas=$skipped"
         spec=$(migration_cells "$E/rollback-$target-preview.json" "$TO_VERSION" "$FROM_VERSION")
         for key in $(migration_outcomes "$TO_VERSION" "$FROM_VERSION"); do
@@ -1218,11 +1331,12 @@ cmd_migrate_rollback() { # dry-run | apply <label> [max-batches]
         done
         f=$(migration_preview_one "rollback-$target-restored-$attempt" "$target" "$FROM_VERSION" "$TO_VERSION")
         gate_migration_preview "$f" "$(migration_prereg_spec "$target")" "$target restored cohort"
-        [[ "$(jsonq "$f" preview.scanned)" == "$rows" ]] || die "$target restored cohort denominator differs"
+        [[ "$(jsonq "$f" preview.scanned)" == "$restored_rows" ]] || die "$target restored cohort denominator differs"
         cutoff=$(migration_cutoff_value "$target"); before_in=$(awk -F'|' '$1=="from_in_horizon"{print $2}' "$(migration_scope_file "$target")")
         after_in=$(psql_ro -t -c "SELECT count(*) FROM public.$(migration_target_table "$target") WHERE content_time_validator_version='$FROM_VERSION' AND \"indexedAt\">='$(migration_target_since "$target")' AND \"indexedAt\"<'$cutoff';")
         [[ "$before_in" == "$after_in" ]] || die "$target rollback did not restore the exact in-horizon snapshot"
-        { echo "restored_rows=$rows"; echo "bounded_to_residual=0"; echo "skipped_cas=0"; } | emit "rollback-$target-diff-$attempt.txt"
+        assert_inflight_tail_bound rollback-complete
+        { echo "restored_rows=$restored_rows"; echo "rollback_updated_rows=$rows"; echo "bounded_to_residual=0"; echo "skipped_cas=0"; } | emit "rollback-$target-diff-$attempt.txt"
       done;;
     *) die 'migrate-rollback mode must be dry-run or apply';;
   esac

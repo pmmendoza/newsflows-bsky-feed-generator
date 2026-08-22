@@ -39,6 +39,8 @@ must 'response_sha256:crypto.createHash'
 must 'forward_to_completion'
 must 'FTFU1_MAX_RESUMABLE_INVOCATIONS=${FTFU1_MAX_RESUMABLE_INVOCATIONS:-12}'
 must 'max_resumable_invocations=$FTFU1_MAX_RESUMABLE_INVOCATIONS'
+must 'MIGRATION_TAIL_STABILITY_SECONDS=${MIGRATION_TAIL_STABILITY_SECONDS:-5}'
+must 'MIGRATION_TAIL_STABILITY_SECONDS=$MIGRATION_TAIL_STABILITY_SECONDS'
 must "grep -Fxq 'status=complete'"
 must 'stable_marker_sha256=$stable_sha'
 must '"$REVALIDATE" "$@"'
@@ -321,6 +323,15 @@ grep -Fxq 'complete=true' "$tmp/native-cas-terminal-evidence/native-tail-readbac
   emit() { local name=$1; cat >"$E/$name"; }
   assert_tree() { :; }
   assert_active_catalog_version() { [[ $1 == newsflows-content-time/v3 || $1 == newsflows-content-time/v2 ]]; }
+  printf 'activation_floor=2026-08-21T00:00:00.000Z\ncatalog_commit_floor=2026-08-21T00:00:00.000Z\n' >"$E/activation-floor.txt"
+  printf 'catalog_commit_floor=2026-08-21T00:00:00.000Z\n' >"$E/catalog-commit-floor.txt"
+  empty_tail="$tmp/freeze-empty-tail.tsv"; : >"$empty_tail"
+  bind_inflight_tail() {
+    : >"$E/migrate-inflight-tail-first.tsv"; : >"$E/migrate-inflight-tail.tsv"; : >"$E/migrate-inflight-tail-identities.tsv"
+    printf '%s\n' '{"preview":{"scanned":0,"truncated":false,"counts":{"v2_valid_to_v3_valid":0,"v2_skew_to_v3_clamped":0,"v2_invalid_to_v3_clamped":0,"v2_to_v3_invalid":0,"gt_5m_restored":0,"zero_to_5m_clamped":0}}}' >"$E/migrate-inflight-tail-preview.json"
+    { echo 'catalog_commit_floor=2026-08-21T00:00:00.000Z'; echo 'cutoff=2026-08-21T00:00:00.000Z'; echo 'stability_seconds=5'; echo 'rows=0'; echo 'semantic_rows=0'; echo 'compatible_rows=0'; echo "snapshot_sha256=$(sha256sum "$E/migrate-inflight-tail.tsv" | cut -d' ' -f1)"; echo "identities_sha256=$(sha256sum "$E/migrate-inflight-tail-identities.tsv" | cut -d' ' -f1)"; echo "preview_sha256=$(sha256sum "$E/migrate-inflight-tail-preview.json" | cut -d' ' -f1)"; echo 'outcome_cells=v2_valid_to_v3_valid=0,v2_skew_to_v3_clamped=0,v2_invalid_to_v3_clamped=0,v2_to_v3_invalid=0,gt_5m_restored=0,zero_to_5m_clamped=0'; } >"$E/migrate-inflight-tail.txt"
+  }
+  assert_inflight_tail_bound() { :; }
   latest_control() { echo "$E/pg-control-1.txt"; }
   sleep() { :; }
   psql_ro() {
@@ -351,7 +362,29 @@ grep -Fxq 'complete=true' "$tmp/native-cas-terminal-evidence/native-tail-readbac
   grep -Fxq 'ir_restored_valid=0' "$E/migrate-stable-population.txt"
   grep -Fxq 'ir_total_denominator=1' "$E/migrate-stable-population.txt"
 
+  # No forward writes means an exact zero-row reverse is the correct rollback;
+  # the full frozen cohort must still be present after catalog restoration.
+  zero_rollback_e="$tmp/zero-rollback-evidence"; cp -R "$E" "$zero_rollback_e"
+  (
+    E=$zero_rollback_e
+    migration_preview_one() {
+      local out=$1 from=$3 n=2
+      if [[ $from == "$TO_VERSION" ]]; then
+        n=0; printf '{"preview":{"scanned":0,"truncated":false,"counts":{"v3_valid_to_v2_valid":0,"v3_clamped_to_v2_valid":0,"v3_clamped_to_v2_invalid":0,"v3_to_v2_invalid":0,"gt_5m_invalidated":0,"zero_to_5m_unclamped":0}}}\n' >"$E/$out.json"
+      else
+        printf '{"preview":{"scanned":%s,"truncated":false,"counts":{"v2_valid_to_v3_valid":%s,"v2_skew_to_v3_clamped":0,"v2_invalid_to_v3_clamped":0,"v2_to_v3_invalid":0,"gt_5m_restored":0,"zero_to_5m_clamped":0}}}\n' "$n" "$n" >"$E/$out.json"
+      fi
+      echo "$E/$out.json"
+    }
+    migration_apply_one() { echo 'zero rollback unexpectedly wrote' >&2; return 2; }
+    cmd_migrate_rollback dry-run
+    cmd_migrate_rollback apply zero
+    grep -Fxq 'restored_rows=2' "$E/rollback-post-diff-1.txt"
+    grep -Fxq 'rollback_updated_rows=0' "$E/rollback-post-diff-1.txt"
+  )
+
   # Rollback resumes the remaining affected post row after an rc=3 receipt.
+  printf '{"revalidation":{"updated":2,"counts":{"v2_valid_to_v3_valid":2,"v2_skew_to_v3_clamped":0,"v2_invalid_to_v3_clamped":0,"v2_to_v3_invalid":0,"gt_5m_restored":0,"zero_to_5m_clamped":0}}}\n' >"$E/migrate-post-apply-forward-complete.json"
   migration_preview_one() {
     local out=$1 target=$2 from=$3 n
     if [[ $from == "$TO_VERSION" ]]; then
@@ -380,6 +413,7 @@ grep -Fxq 'complete=true' "$tmp/native-cas-terminal-evidence/native-tail-readbac
   cmd_migrate_rollback apply reverse-2
   [[ $(rollback_remaining_rows post) == 0 ]]
   grep -Fxq 'restored_rows=2' "$E/rollback-post-diff-1.txt"
+  grep -Fxq 'rollback_updated_rows=2' "$E/rollback-post-diff-1.txt"
 )
 
 mock=$tmp/mock; mkdir "$mock" "$tmp/evidence"

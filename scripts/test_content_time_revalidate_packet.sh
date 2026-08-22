@@ -21,6 +21,149 @@ mkdir -p "$E"
 emit() { mkdir -p "$E"; dd of="$E/$1" status=none; }
 sleep() { :; }
 [[ $(migration_targets) == post ]]
+hashed_identity=$(printf '%s\n' 'at://did:plc:test/app.bsky.feed.post/1|2026-08-22T20:38:20.651Z|compatible' | hash_inflight_identities)
+[[ $hashed_identity =~ ^[0-9a-f]{64}\|2026-08-22T20:38:20\.651Z\|compatible$ && $hashed_identity != *'at://'* ]]
+
+# A finite post-commit v2 producer tail is valid only when two snapshots agree
+# exactly. Identities stay raw-free; compatible rows are accounted but are not
+# rewritten, while semantic rows join the bounded forward denominator.
+tail_a="$scratch/tail-a.tsv"
+tail_b="$scratch/tail-b.tsv"
+cat >"$tail_a" <<'EOF'
+1111111111111111111111111111111111111111111111111111111111111111|2026-08-22T20:38:20.651Z|compatible
+2222222222222222222222222222222222222222222222222222222222222222|2026-08-22T20:38:20.681Z|compatible
+EOF
+cp "$tail_a" "$tail_b"
+tail_receipt=$(inflight_tail_stability_receipt "$tail_a" "$tail_b")
+grep -Fxq 'rows=2' <<<"$tail_receipt"
+grep -Fxq 'semantic_rows=0' <<<"$tail_receipt"
+grep -Fxq 'compatible_rows=2' <<<"$tail_receipt"
+grep -Eq '^snapshot_sha256=[0-9a-f]{64}$' <<<"$tail_receipt"
+printf '%s\n' '3333333333333333333333333333333333333333333333333333333333333333|2026-08-22T20:38:20.700Z|compatible' >>"$tail_b"
+if ( inflight_tail_stability_receipt "$tail_a" "$tail_b" ); then
+  echo 'continued late-v2 producer growth was accepted' >&2; exit 1
+fi
+cp "$tail_a" "$tail_b"
+sed -i.bak 's/111111/aaaaaa/' "$tail_b"
+if ( inflight_tail_stability_receipt "$tail_a" "$tail_b" ); then
+  echo 'tail identity tamper was accepted' >&2; exit 1
+fi
+rm -f "$tail_b.bak"
+empty_a="$scratch/empty-a.tsv"; empty_b="$scratch/empty-b.tsv"
+: >"$empty_a"; : >"$empty_b"
+empty_receipt=$(inflight_tail_stability_receipt "$empty_a" "$empty_b")
+grep -Fxq 'rows=0' <<<"$empty_receipt"
+grep -Fxq 'semantic_rows=0' <<<"$empty_receipt"
+grep -Fxq 'compatible_rows=0' <<<"$empty_receipt"
+
+bind_e="$scratch/bind-e"; mkdir -p "$bind_e"; printf 'catalog_commit_floor=2026-08-22T20:38:20.612Z\n' >"$bind_e/catalog-commit-floor.txt"
+(
+  E=$bind_e
+  write_inflight_tail_snapshot() { cp "$tail_a" "$1"; }
+  write_inflight_tail_identities() { cut -d'|' -f1,2 "$tail_a" >"$1"; }
+  psql_ro() { echo 2026-08-22T20:38:20.682Z; }
+  migration_preview_one() {
+    local out=$1 cutoff=${7:-}
+    [[ ${MIGRATION_SINCE_OVERRIDE:-} == 2026-08-22T20:38:20.612Z && $cutoff == 2026-08-22T20:38:20.682Z ]]
+    printf '%s\n' '{"preview":{"scanned":0,"truncated":false,"counts":{"v2_valid_to_v3_valid":0,"v2_skew_to_v3_clamped":0,"v2_invalid_to_v3_clamped":0,"v2_to_v3_invalid":0,"gt_5m_restored":0,"zero_to_5m_clamped":0}}}' >"$E/$out.json"
+    echo "$E/$out.json"
+  }
+  bind_inflight_tail
+  grep -Fxq 'rows=2' "$E/migrate-inflight-tail.txt"
+  grep -Fxq 'semantic_rows=0' "$E/migrate-inflight-tail.txt"
+  grep -Fxq 'compatible_rows=2' "$E/migrate-inflight-tail.txt"
+  grep -Fxq 'cutoff=2026-08-22T20:38:20.682Z' "$E/migrate-inflight-tail.txt"
+)
+
+make_tail_fixture() { # <dir> <floor> <cutoff> <snapshot>
+  local dir=$1 floor=$2 cutoff=$3 snapshot=$4 rows semantic compatible cells preview
+  mkdir -p "$dir"; cp "$snapshot" "$dir/migrate-inflight-tail-first.tsv"; cp "$snapshot" "$dir/migrate-inflight-tail.tsv"
+  cut -d'|' -f1,2 "$snapshot" >"$dir/migrate-inflight-tail-identities.tsv"
+  rows=$(wc -l <"$snapshot" | tr -d ' '); semantic=$(awk -F'|' '$3=="semantic"{n++}END{print n+0}' "$snapshot"); compatible=$((rows-semantic))
+  cells="v2_valid_to_v3_valid=$semantic,v2_skew_to_v3_clamped=0,v2_invalid_to_v3_clamped=0,v2_to_v3_invalid=0,gt_5m_restored=0,zero_to_5m_clamped=0"
+  preview=$(printf '{"preview":{"scanned":%s,"truncated":false,"counts":{"v2_valid_to_v3_valid":%s,"v2_skew_to_v3_clamped":0,"v2_invalid_to_v3_clamped":0,"v2_to_v3_invalid":0,"gt_5m_restored":0,"zero_to_5m_clamped":0}}}\n' "$semantic" "$semantic")
+  printf '%s' "$preview" >"$dir/migrate-inflight-tail-preview.json"
+  {
+    echo "catalog_commit_floor=$floor"; echo "cutoff=$cutoff"; echo "stability_seconds=$MIGRATION_TAIL_STABILITY_SECONDS"
+    echo "rows=$rows"; echo "semantic_rows=$semantic"; echo "compatible_rows=$compatible"
+    echo "snapshot_sha256=$(sha256sum "$snapshot" | cut -d' ' -f1)"
+    echo "identities_sha256=$(sha256sum "$dir/migrate-inflight-tail-identities.tsv" | cut -d' ' -f1)"
+    echo "preview_sha256=$(sha256sum "$dir/migrate-inflight-tail-preview.json" | cut -d' ' -f1)"
+    echo "outcome_cells=$cells"
+  } >"$dir/migrate-inflight-tail.txt"
+  printf 'catalog_commit_floor=%s\n' "$floor" >"$dir/catalog-commit-floor.txt"
+}
+
+# Exact-tail state gates: two compatible rows remain v2, a continued producer
+# or a native v3 identity entering the bound window fails, and hash tampering
+# is terminal. A semantic tail row must converge before forward completion and
+# is restored for rollback accounting.
+tail_gate_e="$scratch/tail-gate-e"; make_tail_fixture "$tail_gate_e" 2026-08-22T20:38:20.612Z 2026-08-22T20:38:20.682Z "$tail_a"
+(
+  E=$tail_gate_e MOCK_CURRENT_SNAPSHOT=$tail_a MOCK_ALL_IDENTITIES=$tail_gate_e/migrate-inflight-tail-identities.tsv MOCK_LATE_COUNT=0
+  write_inflight_tail_snapshot() { cp "$MOCK_CURRENT_SNAPSHOT" "$1"; }
+  write_inflight_tail_identities() { cp "$MOCK_ALL_IDENTITIES" "$1"; }
+  psql_ro() { echo "$MOCK_LATE_COUNT"; }
+  assert_inflight_tail_bound pending
+  assert_inflight_tail_bound forward-complete
+  assert_inflight_tail_bound rollback-complete
+  MOCK_LATE_COUNT=1
+  if ( assert_inflight_tail_bound pending ); then echo 'continued stale producer passed the bound' >&2; exit 1; fi
+  MOCK_LATE_COUNT=0
+  cp "$MOCK_ALL_IDENTITIES" "$scratch/native-overlap.tsv"; printf '%s\n' '4444444444444444444444444444444444444444444444444444444444444444|2026-08-22T20:38:20.670Z' >>"$scratch/native-overlap.tsv"
+  MOCK_ALL_IDENTITIES=$scratch/native-overlap.tsv
+  if ( assert_inflight_tail_bound pending ); then echo 'native v3 overlap passed the exact identity bound' >&2; exit 1; fi
+  MOCK_ALL_IDENTITIES=$tail_gate_e/migrate-inflight-tail-identities.tsv
+  cp "$E/migrate-inflight-tail.tsv" "$scratch/bound-snapshot"
+  printf '%s\n' 'tamper' >>"$E/migrate-inflight-tail.tsv"
+  if ( assert_inflight_tail_bound pending ); then echo 'tail snapshot hash tamper passed' >&2; exit 1; fi
+  cp "$scratch/bound-snapshot" "$E/migrate-inflight-tail.tsv"
+)
+
+semantic_tail="$scratch/semantic-tail.tsv"
+cat >"$semantic_tail" <<'EOF'
+1111111111111111111111111111111111111111111111111111111111111111|2026-08-22T20:38:20.651Z|semantic
+2222222222222222222222222222222222222222222222222222222222222222|2026-08-22T20:38:20.681Z|compatible
+EOF
+semantic_gate_e="$scratch/semantic-gate-e"; make_tail_fixture "$semantic_gate_e" 2026-08-22T20:38:20.612Z 2026-08-22T20:38:20.682Z "$semantic_tail"
+compatible_only="$scratch/compatible-only.tsv"; tail -n 1 "$semantic_tail" >"$compatible_only"
+(
+  E=$semantic_gate_e MOCK_CURRENT_SNAPSHOT=$semantic_tail MOCK_ALL_IDENTITIES=$semantic_gate_e/migrate-inflight-tail-identities.tsv MOCK_LATE_COUNT=0
+  write_inflight_tail_snapshot() { cp "$MOCK_CURRENT_SNAPSHOT" "$1"; }
+  write_inflight_tail_identities() { cp "$MOCK_ALL_IDENTITIES" "$1"; }
+  psql_ro() { echo "$MOCK_LATE_COUNT"; }
+  assert_inflight_tail_bound pending
+  if ( assert_inflight_tail_bound forward-complete ); then echo 'semantic tail passed before migration' >&2; exit 1; fi
+  MOCK_CURRENT_SNAPSHOT=$compatible_only
+  assert_inflight_tail_bound forward-complete
+  MOCK_CURRENT_SNAPSHOT=$semantic_tail
+  assert_inflight_tail_bound rollback-complete
+)
+
+zero_gate_e="$scratch/zero-gate-e"; make_tail_fixture "$zero_gate_e" 2026-08-22T20:38:20.612Z 2026-08-22T20:38:20.612Z "$empty_a"
+(
+  E=$zero_gate_e MOCK_CURRENT_SNAPSHOT=$empty_a MOCK_ALL_IDENTITIES=$zero_gate_e/migrate-inflight-tail-identities.tsv MOCK_LATE_COUNT=0
+  write_inflight_tail_snapshot() { cp "$MOCK_CURRENT_SNAPSHOT" "$1"; }
+  write_inflight_tail_identities() { cp "$MOCK_ALL_IDENTITIES" "$1"; }
+  psql_ro() { echo "$MOCK_LATE_COUNT"; }
+  assert_inflight_tail_bound pending
+  assert_inflight_tail_bound forward-complete
+  assert_inflight_tail_bound rollback-complete
+)
+
+# Rollback binds to realized forward changes, not the frozen cohort. A forward
+# apply of zero therefore requires and accepts an exact zero-row reverse.
+rollback_bound_e="$scratch/rollback-bound-e"; mkdir -p "$rollback_bound_e"
+printf '%s\n' '{"preview":{"scanned":0}}' >"$rollback_bound_e/rollback-post-preview.json"
+( E=$rollback_bound_e; assert_rollback_preview_matches_forward post "$E/rollback-post-preview.json" )
+printf '%s\n' '{"preview":{"scanned":1}}' >"$rollback_bound_e/rollback-post-preview.json"
+if ( E=$rollback_bound_e; assert_rollback_preview_matches_forward post "$E/rollback-post-preview.json" ); then
+  echo 'rollback accepted a reverse row with no realized forward change' >&2; exit 1
+fi
+printf '%s\n' '{"revalidation":{"updated":2}}' >"$rollback_bound_e/migrate-post-apply-forward-1.json"
+printf '%s\n' 'producer_converged_rows=1' >"$rollback_bound_e/migrate-post-convergence-authorize-1.txt"
+printf '%s\n' '{"preview":{"scanned":3}}' >"$rollback_bound_e/rollback-post-preview.json"
+( E=$rollback_bound_e; assert_rollback_preview_matches_forward post "$E/rollback-post-preview.json" )
 
 # The cutoff uses only the semantic transition cohorts and fails closed on
 # genuine overlap; compatible native v2/v3 history is irrelevant.
@@ -36,6 +179,7 @@ cutoff_sql=$(migration_cutoff_sql post)
 cutoff_bounds='max_from=2026-08-21T00:00:00.000Z|min_to=2026-08-21T00:00:00.000Z|cutoff=2026-08-21T00:00:00.000Z'
 if ( migration_derive_cutoff post 2 ); then echo 'overlapping cohorts were accepted' >&2; exit 1; fi
 printf 'activation_floor=2026-08-21T12:00:00.000Z\n' >"$E/activation-floor.txt"
+make_tail_fixture "$E" 2026-08-21T12:00:00.000Z 2026-08-21T12:00:00.000Z "$empty_a"
 cutoff_bounds='max_from=2026-08-21T11:59:59.999Z|min_to=2026-08-21T12:00:00.000Z|cutoff=2026-08-21T12:00:00.000Z'
 migration_derive_cutoff post 3
 grep -Fxq 'cutoff=2026-08-21T12:00:00.000Z' "$E/migrate-freeze-post-cutoff-3.txt"
@@ -218,6 +362,7 @@ fwd_bad_receipt="$scratch/bad-fwd-receipt.txt"
 fwd_e="$scratch/fwd-flow-e"; mkdir -p "$fwd_e"
 (
   E="$fwd_e"
+  make_tail_fixture "$E" 2026-08-21T00:00:00.000Z 2026-08-21T00:00:00.000Z "$empty_a"
   preview_content='{"preview":{"scanned":10,"truncated":false,"counts":{"v2_valid_to_v3_valid":5,"v2_skew_to_v3_clamped":5,"v2_invalid_to_v3_clamped":0,"v2_to_v3_invalid":0,"gt_5m_restored":0,"zero_to_5m_clamped":5}}}'
   printf '%s\n' "$preview_content" >"$E/migrate-freeze-post-preview-1.json"
   post_preview_sha=$(printf '%s\n' "$preview_content" | sha256sum | cut -d' ' -f1)
@@ -229,6 +374,7 @@ fwd_e="$scratch/fwd-flow-e"; mkdir -p "$fwd_e"
   {
     echo "attempt=1"
     echo "drain_seconds=60"
+    echo "tail_marker_sha256=$(sha256sum "$E/migrate-inflight-tail.txt" | cut -d' ' -f1)"
     echo "max_preview_rows=123456"
     echo "post_cutoff=2026-08-21T00:00:00.000Z"
     echo "post_rows=10"
@@ -255,6 +401,9 @@ fwd_e="$scratch/fwd-flow-e"; mkdir -p "$fwd_e"
   }
   control_rates() { echo '1 0 0'; }
   pgstat_table_read() { echo '1|1|0|1|1'; }
+  assert_inflight_tail_bound() {
+    [[ ${INJECT_LATE_V2_ALL:-0} == 0 && ${INJECT_LATE_V2_SEMANTIC:-0} == 0 ]] || die 'simulated continued late-v2 producer'
+  }
 
   # 1. Truncated authorization preview fails closed without leaving authorization marker or convergence receipt
   migration_preview_one() {
@@ -371,6 +520,7 @@ fwd_e="$scratch/fwd-flow-e"; mkdir -p "$fwd_e"
 all_conv_e="$scratch/all-conv-e"; mkdir -p "$all_conv_e"
 (
   E="$all_conv_e"
+  make_tail_fixture "$E" 2026-08-21T00:00:00.000Z 2026-08-21T00:00:00.000Z "$empty_a"
   preview_content='{"preview":{"scanned":5,"truncated":false,"counts":{"v2_valid_to_v3_valid":3,"v2_skew_to_v3_clamped":2,"v2_invalid_to_v3_clamped":0,"v2_to_v3_invalid":0,"gt_5m_restored":0,"zero_to_5m_clamped":2}}}'
   printf '%s\n' "$preview_content" >"$E/migrate-freeze-post-preview-1.json"
   post_preview_sha=$(printf '%s\n' "$preview_content" | sha256sum | cut -d' ' -f1)
@@ -382,6 +532,7 @@ all_conv_e="$scratch/all-conv-e"; mkdir -p "$all_conv_e"
   {
     echo "attempt=1"
     echo "drain_seconds=60"
+    echo "tail_marker_sha256=$(sha256sum "$E/migrate-inflight-tail.txt" | cut -d' ' -f1)"
     echo "max_preview_rows=123456"
     echo "post_cutoff=2026-08-21T00:00:00.000Z"
     echo "post_rows=5"
@@ -405,6 +556,7 @@ all_conv_e="$scratch/all-conv-e"; mkdir -p "$all_conv_e"
   }
   control_rates() { echo '1 0 0'; }
   pgstat_table_read() { echo '1|1|0|1|1'; }
+  assert_inflight_tail_bound() { :; }
 
   migration_preview_one() {
     local out=$1
@@ -469,9 +621,11 @@ prepare_forward_candidate_e() {
   local dst=$1
   mkdir -p "$dst"
   cp "$fwd_e"/migrate-stable-population.txt "$fwd_e"/migrate-freeze-{post,ir}-preview-1.json \
-    "$fwd_e"/migrate-freeze-post-{cutoff-1.txt,scope-1.tsv} "$fwd_e"/{activation-floor,catalog-commit-floor}.txt "$dst/"
+    "$fwd_e"/migrate-freeze-post-{cutoff-1.txt,scope-1.tsv} "$fwd_e"/{activation-floor,catalog-commit-floor}.txt \
+    "$fwd_e"/migrate-inflight-tail* "$dst/"
 }
 assert_active_catalog_version() { [[ $1 == "$TO_VERSION" ]]; }
+assert_inflight_tail_bound() { :; }
 psql_ro() {
   [[ "$*" == *'feedgen_ops.feed_catalog'* ]] && { echo "$EXPECTED_CONTRACT_ROWS|1|$TO_VERSION"; return; }
   echo 0
