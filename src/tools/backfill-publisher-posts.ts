@@ -1850,6 +1850,7 @@ export type RevalidateCliOptions = {
   maxPreviewRows: number
   packetSha256?: string
   maxBatches?: number
+  batchSize: number
   pauseBaselineBytesPerSecond?: number
 }
 
@@ -1940,6 +1941,12 @@ export function parseRevalidateCliArgs(argv: string[]): RevalidateCliOptions {
     }
   }
 
+  const batchSizeRaw = flags.get('batch-size')?.at(-1) || String(REVALIDATION_LIMITS.batchSize)
+  const batchSize = Number.parseInt(batchSizeRaw, 10)
+  if (!Number.isInteger(batchSize) || String(batchSize) !== batchSizeRaw.trim() || batchSize < 1 || batchSize > REVALIDATION_LIMITS.batchSize) {
+    throw new Error(`--batch-size must be an integer from 1 to ${REVALIDATION_LIMITS.batchSize}`)
+  }
+
   const pauseBaselineRaw = flags.get('pause-baseline-bytes-per-s')?.at(-1)
   let pauseBaselineBytesPerSecond: number | undefined
   if (pauseBaselineRaw !== undefined) {
@@ -1965,6 +1972,7 @@ export function parseRevalidateCliArgs(argv: string[]): RevalidateCliOptions {
     maxPreviewRows,
     packetSha256,
     maxBatches,
+    batchSize,
     pauseBaselineBytesPerSecond,
   }
 }
@@ -2041,7 +2049,7 @@ async function mainRevalidate(argv: string[]) {
         untilExclusive: options.untilExclusive,
         fromVersion: options.fromVersion,
         toVersion: options.toVersion,
-        batchSize: REVALIDATION_LIMITS.batchSize,
+        batchSize: options.batchSize,
         packetSha256: options.packetSha256,
         afterAuthor: checkpoint?.cursorAuthor,
         afterUri: checkpoint?.cursorUri,
@@ -2060,7 +2068,7 @@ async function mainRevalidate(argv: string[]) {
         db,
         actors,
         options.since,
-        REVALIDATION_LIMITS.batchSize,
+        options.batchSize,
         options.maxPreviewRows,
         options.table,
         options.fromVersion,
@@ -2083,6 +2091,7 @@ async function mainRevalidate(argv: string[]) {
       until_exclusive: options.untilExclusive?.toISOString() ?? null,
       from_validator_version: options.fromVersion,
       to_validator_version: options.toVersion,
+      batch_size: options.batchSize,
       packet_sha256: options.packetSha256 ?? null,
       preview,
       revalidation,

@@ -413,6 +413,7 @@ console.log('receipt raw-free shape checks passed')
   const bare = parseRevalidateCliArgs([])
   check(bare.packetSha256 === undefined, 'packet-sha256 is optional (only required with --apply, enforced in mainRevalidate)')
   check(bare.maxBatches === undefined, 'max-batches defaults to unlimited (undefined)')
+  check(bare.batchSize === 500, 'batch-size defaults to the reviewed maximum')
   check(bare.allAuthors === false, '--all-authors defaults off')
   check(bare.untilExclusive === undefined, '--until defaults to an unbounded upper window')
   const bounded = parseRevalidateCliArgs(['--since', '2026-08-01T00:00:00.000Z', '--until', '2026-08-02T00:00:00.000Z'])
@@ -461,6 +462,7 @@ console.log('receipt raw-free shape checks passed')
 
   const withMaxBatches = parseRevalidateCliArgs(['--max-batches', '3'])
   check(withMaxBatches.maxBatches === 3, '--max-batches must be captured as a number')
+  check(parseRevalidateCliArgs(['--batch-size', '50']).batchSize === 50, '--batch-size must be captured as a number')
 
   // Leading/trailing whitespace around an otherwise-valid integer (e.g. ' 3 ')
   // is deliberately accepted (trimmed) -- only genuinely non-integer input
@@ -469,6 +471,12 @@ console.log('receipt raw-free shape checks passed')
     check(
       throws(() => parseRevalidateCliArgs(['--max-batches', bad])),
       `--max-batches must reject non-positive-integer input: ${JSON.stringify(bad)}`,
+    )
+  }
+  for (const bad of ['0', '-1', '501', '1.5', 'abc', ' ', '3abc']) {
+    check(
+      throws(() => parseRevalidateCliArgs(['--batch-size', bad])),
+      `--batch-size must reject input outside 1..500: ${JSON.stringify(bad)}`,
     )
   }
 
@@ -562,6 +570,6 @@ function throws(fn: () => unknown): boolean {
   check(engagementBatch.cursor_uri === expectedHash, 'engagement batch summary uses sha256 of cursor URI')
 }
 
-console.log('parseRevalidateCliArgs --packet-sha256 / --max-batches checks passed')
+console.log('parseRevalidateCliArgs packet/batch checks passed')
 
 console.log('content-time revalidate contract tests passed')

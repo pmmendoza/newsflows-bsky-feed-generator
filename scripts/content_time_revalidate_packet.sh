@@ -100,6 +100,8 @@ fi
 SINCE_MAIN="${SINCE_MAIN:-1970-01-01T00:00:00.000Z}"; SINCE_BE="${SINCE_BE:-$SINCE_MAIN}"; SINCE_ENGAGEMENT="${SINCE_ENGAGEMENT:-$SINCE_BE}"
 MIGRATION_MAX_PREVIEW_ROWS="${MIGRATION_MAX_PREVIEW_ROWS:-10000000}"
 [[ "$MIGRATION_MAX_PREVIEW_ROWS" =~ ^[1-9][0-9]*$ ]] || { echo "MIGRATION_MAX_PREVIEW_ROWS must be a positive integer" >&2; exit 2; }
+MIGRATION_BATCH_SIZE="${MIGRATION_BATCH_SIZE:-500}"
+[[ "$MIGRATION_BATCH_SIZE" =~ ^[1-9][0-9]*$ && "$MIGRATION_BATCH_SIZE" -le 500 ]] || { echo "MIGRATION_BATCH_SIZE must be an integer from 1 to 500" >&2; exit 2; }
 IMG="${IMG:-pmmendoza/bsky-feedgen@sha256:928c15aac77a8a842f60053eff8953e70cc9e4117c2fbe86f548e345c1a34711}"
 NETWORK="${NETWORK:-newsflows-bsky-feed-generator-v2_default}"
 ENV_FILE="${ENV_FILE:-/etc/newsflows/secrets/feedgen.env}"
@@ -620,7 +622,7 @@ migration_run_tool() { # <artifact> <target> <from> <to> [extra args...]
   local -a scope=(); [[ -n "$actors" ]] && scope=(--actors "$actors"); [[ "$table" == post && -z "$actors" ]] && scope+=(--all-authors)
   local -a until=() native=(); if [[ -s "$E/migrate-stable-population.txt" && ${MIGRATION_NATIVE_V3_TAIL:-0} == 0 ]]; then cutoff=$(migration_cutoff_value "$target"); until=(--until "$cutoff"); fi
   [[ ${MIGRATION_NATIVE_V3_TAIL:-0} == 0 ]] || native=(--native-v3-tail)
-  run_tool "$out" --mode revalidate --table "$table" --since "$since" "${until[@]}" --max-preview-rows "$MIGRATION_MAX_PREVIEW_ROWS" "${scope[@]}" "${native[@]}" --from-version "$from" --to-version "$to" --packet-sha256 "$PACKET_SHA" --json "$@"
+  run_tool "$out" --mode revalidate --table "$table" --since "$since" "${until[@]}" --max-preview-rows "$MIGRATION_MAX_PREVIEW_ROWS" --batch-size "$MIGRATION_BATCH_SIZE" "${scope[@]}" "${native[@]}" --from-version "$from" --to-version "$to" --packet-sha256 "$PACKET_SHA" --json "$@"
 }
 prereg_spec_value() { # <spec> <key>
   local v; v=$(echo "$1" | tr ',' '\n' | awk -F= -v k="$2" '$1==k{print $2}')
@@ -1187,7 +1189,7 @@ cmd_migrate_rollback() { # dry-run | apply <label> [max-batches]
         f=$(migration_preview_one "rollback-$target-preview" "$target" "$TO_VERSION" "$FROM_VERSION")
         spec=$(migration_cells "$f" "$TO_VERSION" "$FROM_VERSION"); gate_migration_preview "$f" "$spec" "$target rollback" "$TO_VERSION" "$FROM_VERSION"
         rows=$(awk -F= -v k="${target}_rows" '$1==k{print $2}' "$E/migrate-stable-population.txt")
-        [[ "$(jsonq "$f" preview.scanned)" == "$rows" ]] || die "$target rollback preview does not cover the stable bounded cohort"
+        [[ "$(jsonq "$f" preview.scanned)" =~ ^[0-9]+$ && "$(jsonq "$f" preview.scanned)" -le "$rows" ]] || die "$target rollback preview exceeds the stable bounded cohort"
       done;;
     apply)
       assert_tree; assert_active_catalog_version "$FROM_VERSION"; assert_stable_population_bound

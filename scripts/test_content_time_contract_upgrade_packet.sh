@@ -15,6 +15,7 @@ must '--bsr-effective-config-json "$BSR_EFFECTIVE_CONFIG_JSON"'
 must 'post_bulk "$E/feedgen-forward.json" 03-feedgen-forward-apply'
 must 'revalidate_runner migrate-prepare'
 must 'revalidate_runner migrate-freeze'
+grep -Fq -- '--batch-size "$MIGRATION_BATCH_SIZE"' "$dir/content_time_revalidate_packet.sh"
 must 'TIMER_STATE_LABEL="resume-$attempt"'
 must 'ALLOW_FTFU1_OVERLAP_NORMALIZATION'
 must 'revalidate_runner migrate-normalize-overlap'
@@ -46,6 +47,7 @@ must 'assert_packet_tree'
 must 'assert_runtime_provenance'
 must 'sleep "${DRAIN_INTERVAL_SECONDS:-60}"'
 must 'post_bulk "$E/feedgen-rollback.json" 01-feedgen-rollback-v3-to-v2'
+must 'assert_rollback_ready_files'
 must 'revalidate_runner migrate-rollback apply reverse'
 must 'revalidate_runner migrate-secret-scan'
 must 'revalidate_runner migrate-finalize'
@@ -62,6 +64,7 @@ first_line() { grep -nF -- "$1" "$packet" | head -1 | cut -d: -f1; }
 (( $(line 'post_bulk "$E/feedgen-forward.json" 03-feedgen-forward-apply') < $(line 'revalidate_runner migrate-freeze') ))
 (( $(first_line '  revalidate_runner migrate-freeze') < $(first_line '  forward_to_completion') ))
 (( $(line 'post_bulk "$E/feedgen-forward.json" 03-feedgen-forward-apply') < $(line 'forward_to_completion') ))
+(( $(line 'assert_rollback_ready_files') < $(line 'post_bulk "$E/feedgen-rollback.json" 01-feedgen-rollback-v3-to-v2') ))
 (( $(line 'post_bulk "$E/feedgen-rollback.json" 01-feedgen-rollback-v3-to-v2') < $(line 'revalidate_runner migrate-rollback apply reverse') ))
 
 # Execute the delegated runner's boundary functions: exactly two global
@@ -69,6 +72,16 @@ first_line() { grep -nF -- "$1" "$packet" | head -1 | cut -d: -f1; }
 # separately scoped preview inside that runner, never a migration target.
 runner=$dir/content_time_revalidate_packet.sh
 tmp=$(mktemp -d)
+mkdir "$tmp/rollback-ready"
+set +e
+FTFU1_TEST_MODE=1 E="$tmp/rollback-ready" bash "$packet" test-rollback-ready >/dev/null 2>&1
+rollback_not_ready_rc=$?
+set -e
+[[ $rollback_not_ready_rc == 2 ]]
+printf '{}\n' >"$tmp/rollback-ready/rollback-catalog-sync-dryrun.json"
+printf '{}\n' >"$tmp/rollback-ready/rollback-post-preview.json"
+while IFS= read -r rk; do printf '{}\n' >"$tmp/rollback-ready/rollback-dryrun-$rk.json"; done < <(tr ',' '\n' <<<'newsflow-nl-2,newsflow-fr-2,newsflow-cz-2,newsflow-ir-2,newsflow-be-k,newsflow-be-m')
+FTFU1_TEST_MODE=1 E="$tmp/rollback-ready" bash "$packet" test-rollback-ready
 git -C "$tmp" init -q packet-tree
 git -C "$tmp/packet-tree" -c user.name=test -c user.email=test@example.invalid commit --allow-empty -qm fixture
 packet_tree_sha=$(git -C "$tmp/packet-tree" rev-parse HEAD)

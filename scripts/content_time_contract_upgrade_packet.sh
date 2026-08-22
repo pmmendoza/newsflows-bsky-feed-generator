@@ -41,6 +41,13 @@ emit() {
   rm -f "$tmp"
 }
 split_csv() { tr ',' '\n' <<<"$1"; }
+assert_rollback_ready_files() {
+  local rk
+  [[ -s $E/rollback-catalog-sync-dryrun.json && -s $E/rollback-post-preview.json ]] || die 'rollback dry-run receipts missing; run rollback-dryrun before rollback'
+  while IFS= read -r rk; do
+    [[ -s $E/rollback-dryrun-$rk.json ]] || die "rollback dry-run receipt missing for $rk"
+  done < <(split_csv "$RKEYS")
+}
 assert_packet_tree() {
   local got; got=$(git -C "$TREE" rev-parse HEAD)
   [[ "$got" == "$PACKET_SOURCE_SHA" && -z $(git -C "$TREE" status --porcelain) ]] || die "packet execution tree is not the bound clean commit $PACKET_SOURCE_SHA"
@@ -111,6 +118,9 @@ if [[ $COMMAND == test-packet-tree-binding && ${FTFU1_TEST_MODE:-0} == 1 ]]; the
 fi
 if [[ $COMMAND == test-runtime-provenance && ${FTFU1_TEST_MODE:-0} == 1 ]]; then
   : "${E:?}" "${EXPECTED_IMAGE:?}" "${FEEDGEN_SHA:?}"; assert_runtime_provenance; exit 0
+fi
+if [[ $COMMAND == test-rollback-ready && ${FTFU1_TEST_MODE:-0} == 1 ]]; then
+  : "${E:?}"; assert_rollback_ready_files; exit 0
 fi
 
 for v in E SOURCE_ROOT SOURCE_SHA SOURCE_CATALOG_SHA ROLLBACK_SOURCE_ROOT ROLLBACK_SOURCE_SHA ROLLBACK_CATALOG_SHA TREE PACKET_SOURCE_SHA FEEDGEN_SHA EXPECTED_DIST_SHA EXPECTED_CT_SHA EXPECTED_IMAGE_CT_SHA EXPECTED_IMAGE EXPECTED_TOOL_REFS EXPECTED_RUNNER_SHA EXPECTED_REVALIDATE_RUNNER_SHA PACKET_PATH PACKET_SHA BSR_EFFECTIVE_CONFIG_JSON SINCE_MAIN SINCE_BE SINCE_ENGAGEMENT; do
@@ -376,6 +386,8 @@ cmd_rollback_dryrun() {
 cmd_rollback() {
   assert_bindings
   [[ -f $E/feedgen-rollback.json ]] || die 'rollback body missing'
+  active_version_gate "$V3"
+  assert_rollback_ready_files
   fence_timers
   KEEP_TIMERS_FENCED_ON_EXIT=1
   post_bulk "$E/feedgen-rollback.json" 01-feedgen-rollback-v3-to-v2
