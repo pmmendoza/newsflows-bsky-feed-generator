@@ -51,7 +51,7 @@ export const isRetentionSchedulerEnabledStrict = (): boolean => {
 }
 
 export const isEngagementCompactionEnabledStrict = (): boolean => {
-  return process.env.FEEDGEN_ENGAGEMENT_COMPACTION_ENABLED === 'true'
+  return getBoolEnv('FEEDGEN_ENGAGEMENT_COMPACTION_ENABLED', false)
 }
 
 export const getRetentionConfig = (): RetentionConfig => {
