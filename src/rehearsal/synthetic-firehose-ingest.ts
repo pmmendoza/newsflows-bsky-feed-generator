@@ -272,6 +272,16 @@ async function seedScopedIngestionFixtures(db: Database): Promise<void> {
       retired_at timestamptz
     )
   `.execute(db)
+  await sql`
+    CREATE TABLE IF NOT EXISTS feedgen_ops.study_registry (
+      study_id varchar NOT NULL,
+      did varchar NOT NULL,
+      active_from timestamptz NOT NULL,
+      active_until timestamptz,
+      source varchar,
+      status varchar NOT NULL
+    )
+  `.execute(db)
 
   await db
     .insertInto('feedgen_ops.feed_catalog')
@@ -306,6 +316,22 @@ async function seedScopedIngestionFixtures(db: Database): Promise<void> {
     .onConflict((oc) =>
       oc.column('did').doUpdateSet({ handle: 'synthetic-subscriber.test' }),
     )
+    .execute()
+
+  await db
+    .deleteFrom('feedgen_ops.study_registry')
+    .where('did', '=', SYNTHETIC_SUBSCRIBER)
+    .execute()
+  await db
+    .insertInto('feedgen_ops.study_registry')
+    .values({
+      study_id: 'synthetic-study',
+      did: SYNTHETIC_SUBSCRIBER,
+      active_from: new Date(Date.now() - 60_000),
+      active_until: null,
+      source: 'synthetic-firehose-ingest',
+      status: 'active',
+    })
     .execute()
 
   await db

@@ -4,7 +4,7 @@ import { resolvePublisherDids } from './publisher-dids'
 export type IngestionScope = {
   allowlistedAuthorDids: Set<string>
   publisherDids: Set<string>
-  subscriberDids: Set<string>
+  observedParticipantDids: Set<string>
 }
 
 type CachedScope = {
@@ -50,6 +50,29 @@ export const didFromAtUri = (uri: string | undefined | null): string | null => {
   return match ? match[1] : null
 }
 
+export function shouldAdmitEngagementForScope(
+  scope: IngestionScope,
+  author: string,
+  subjectUri: string,
+  trackObservedParticipantActivity: boolean,
+  restrictPublisherEngagementToParticipants: boolean,
+): boolean {
+  if (scope.publisherDids.has(author)) return true
+
+  const subjectDid = didFromAtUri(subjectUri)
+  if (subjectDid && scope.allowlistedAuthorDids.has(subjectDid)) {
+    if (
+      restrictPublisherEngagementToParticipants &&
+      scope.publisherDids.has(subjectDid)
+    ) {
+      return scope.observedParticipantDids.has(author)
+    }
+    return true
+  }
+
+  return trackObservedParticipantActivity && scope.observedParticipantDids.has(author)
+}
+
 export async function getIngestionScope(db: Database): Promise<IngestionScope> {
   const now = Date.now()
   const refreshMs = allowlistRefreshMs()
@@ -65,20 +88,31 @@ export async function getIngestionScope(db: Database): Promise<IngestionScope> {
   refreshInFlight = (async () => {
     const publisherDids = new Set(await resolvePublisherDids(db))
 
-    const followsRows = await db.selectFrom('follows').select('follows').execute()
-    const allowlistedAuthorDids = new Set<string>(followsRows.map((r) => r.follows))
-    for (const did of publisherDids) allowlistedAuthorDids.add(did)
+    const activeAt = new Date()
+    const observedRows = await db
+      .selectFrom('feedgen_ops.study_registry')
+      .select('did')
+      .where('status', 'not like', '%:stop_tracking')
+      .where('active_from', '<=', activeAt)
+      .where((eb) => eb.or([
+        eb('active_until', 'is', null),
+        eb('active_until', '>', activeAt),
+      ]))
+      .execute()
+    const observedParticipantDids = new Set(observedRows.map((row) => row.did))
 
-    const subscriberDids = new Set<string>()
-    if (trackSubscriberActivityEnabled() || restrictPublisherEngagementToSubscribersEnabled()) {
-      const subs = await db.selectFrom('subscriber').select('did').execute()
-      for (const row of subs) subscriberDids.add(row.did)
-    }
+    const followsRows = await db.selectFrom('follows').select(['subject', 'follows']).execute()
+    const allowlistedAuthorDids = new Set<string>(
+      followsRows
+        .filter((row) => observedParticipantDids.has(row.subject))
+        .map((row) => row.follows),
+    )
+    for (const did of publisherDids) allowlistedAuthorDids.add(did)
 
     const scope: IngestionScope = {
       allowlistedAuthorDids,
       publisherDids,
-      subscriberDids,
+      observedParticipantDids,
     }
 
     cached = { loadedAtMs: Date.now(), scope }

@@ -7,6 +7,7 @@ import {
   didFromAtUri,
   getIngestionScope,
   scopedIngestionEnabled,
+  shouldAdmitEngagementForScope,
   trackSubscriberActivityEnabled,
   restrictPublisherEngagementToSubscribersEnabled,
 } from './util/ingestion-scope'
@@ -95,7 +96,7 @@ export class FirehoseSubscription extends FirehoseSubscriptionBase {
       if (rootDid && scope.allowlistedAuthorDids.has(rootDid)) return true
       if (parentDid && scope.allowlistedAuthorDids.has(parentDid)) return true
 
-      if (trackSubscriberActivity && scope.subscriberDids.has(create.author)) return true
+      if (trackSubscriberActivity && scope.observedParticipantDids.has(create.author)) return true
 
       return false
     }
@@ -114,36 +115,13 @@ export class FirehoseSubscription extends FirehoseSubscriptionBase {
       if (!subjectUri || !isPostUri(subjectUri)) return false
       if (!scopedIngestion || !scope) return true
 
-      const subjectDid = didFromAtUri(subjectUri)
-      if (subjectDid && scope.allowlistedAuthorDids.has(subjectDid)) {
-        if (
-          restrictPublisherEngagementToSubscribers &&
-          scope.publisherDids.has(subjectDid) &&
-          scope.subscriberDids.size > 0
-        ) {
-          return scope.subscriberDids.has(author)
-        }
-        return true
-      }
-
-      if (trackSubscriberActivity && scope.subscriberDids.has(author)) return true
-
-      return false
-    }
-
-    const shouldStoreQuoteEngagement = (
-      author: string,
-      subjectUri: string | null | undefined,
-    ): boolean => {
-      if (!subjectUri || !isPostUri(subjectUri)) return false
-      if (!scopedIngestion || !scope) return true
-
-      if (trackSubscriberActivity && scope.subscriberDids.has(author)) return true
-
-      const subjectDid = didFromAtUri(subjectUri)
-      if (subjectDid && scope.publisherDids.has(subjectDid)) return true
-
-      return false
+      return shouldAdmitEngagementForScope(
+        scope,
+        author,
+        subjectUri,
+        trackSubscriberActivity,
+        restrictPublisherEngagementToSubscribers,
+      )
     }
 
     // This logs the text of every post off the firehose.
@@ -252,7 +230,7 @@ export class FirehoseSubscription extends FirehoseSubscriptionBase {
           .flatMap((create) => {
             const quoted = getQuotedRecord(create.record?.embed)
             if (!quoted) return []
-            if (!shouldStoreQuoteEngagement(create.author, quoted.uri)) return []
+            if (!shouldStoreEngagementFor(create.author, quoted.uri)) return []
             const engIndexedAt = new Date().toISOString()
             const contentTime = validateContentTime(
               create.record.createdAt,
