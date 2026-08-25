@@ -1,4 +1,5 @@
 import { Database } from '../db'
+import type { EngagementRetentionQueue } from '../db/schema'
 import { resolvePublisherDids } from './publisher-dids'
 
 export type IngestionScope = {
@@ -32,6 +33,10 @@ export const scopedIngestionEnabled = (): boolean => {
   return getBoolEnv('FEEDGEN_SCOPED_INGESTION', false)
 }
 
+export const scopedIngestionShadowEnabled = (): boolean => {
+  return getBoolEnv('FEEDGEN_SCOPED_INGESTION_SHADOW', false)
+}
+
 export const trackSubscriberActivityEnabled = (): boolean => {
   return getBoolEnv('FEEDGEN_TRACK_SUBSCRIBER_ACTIVITY', false)
 }
@@ -48,6 +53,49 @@ export const didFromAtUri = (uri: string | undefined | null): string | null => {
   if (!uri) return null
   const match = /^at:\/\/([^/]+)\//.exec(uri)
   return match ? match[1] : null
+}
+
+export type ScopedAdmissionRule =
+  | 'participant_actor'
+  | 'publisher_actor'
+  | 'publisher_target'
+  | 'followed_target'
+  | 'discarded'
+
+export type ScopedShadowCount = { rows: number; bytes: number }
+export type ScopedShadowCounts = Record<ScopedAdmissionRule, ScopedShadowCount>
+
+export const emptyScopedShadowCounts = (): ScopedShadowCounts => ({
+  participant_actor: { rows: 0, bytes: 0 },
+  publisher_actor: { rows: 0, bytes: 0 },
+  publisher_target: { rows: 0, bytes: 0 },
+  followed_target: { rows: 0, bytes: 0 },
+  discarded: { rows: 0, bytes: 0 },
+})
+
+export function classifyScopedAdmissionRule(
+  scope: IngestionScope,
+  author: string,
+  targetUri: string | null | undefined,
+): ScopedAdmissionRule {
+  if (scope.observedParticipantDids.has(author)) return 'participant_actor'
+  if (scope.publisherDids.has(author)) return 'publisher_actor'
+  const targetDid = didFromAtUri(targetUri)
+  if (targetDid && scope.publisherDids.has(targetDid)) return 'publisher_target'
+  if (targetDid && scope.allowlistedAuthorDids.has(targetDid)) return 'followed_target'
+  return 'discarded'
+}
+
+export function addScopedShadowEvidence(
+  counts: ScopedShadowCounts,
+  scope: IngestionScope,
+  author: string,
+  targetUri: string | null | undefined,
+  bytes: number,
+): void {
+  const rule = classifyScopedAdmissionRule(scope, author, targetUri)
+  counts[rule].rows += 1
+  counts[rule].bytes += bytes
 }
 
 export function shouldAdmitEngagementForScope(
@@ -73,14 +121,60 @@ export function shouldAdmitEngagementForScope(
   return trackObservedParticipantActivity && scope.observedParticipantDids.has(author)
 }
 
-export function publicTargetRetentionManagedForScope(
+export function shouldAdmitPostForScope(
   scope: IngestionScope,
   author: string,
+  rootUri: string | null | undefined,
+  quotedUri: string | null | undefined,
+  trackObservedParticipantActivity: boolean,
+): boolean {
+  if (scope.allowlistedAuthorDids.has(author)) return true
+  const targetDid = didFromAtUri(rootUri ?? quotedUri)
+  if (targetDid && scope.allowlistedAuthorDids.has(targetDid)) return true
+  return trackObservedParticipantActivity && scope.observedParticipantDids.has(author)
+}
+
+export function publicTargetRetentionManagedForScope(
+  scope: IngestionScope,
+  _author: string,
   subjectUri: string | null | undefined,
 ): boolean {
-  if (scope.publisherDids.has(author)) return false
   const subjectDid = didFromAtUri(subjectUri)
   return Boolean(subjectDid && scope.allowlistedAuthorDids.has(subjectDid))
+}
+
+export function buildRetentionQueueRows(
+  scope: IngestionScope,
+  insertedPostUris: ReadonlySet<string>,
+  posts: Array<{ uri: string; rootUri: string; author: string; createdAt: string }>,
+  insertedEngagementUris: ReadonlySet<string>,
+  engagements: Array<{ uri: string; subjectUri: string; author: string; createdAt: string; type: number }>,
+): EngagementRetentionQueue[] {
+  const rows: EngagementRetentionQueue[] = posts
+    .filter((post) =>
+      insertedPostUris.has(post.uri)
+      && post.rootUri !== ''
+      && publicTargetRetentionManagedForScope(scope, post.author, post.rootUri))
+    .map((post) => ({
+      source_kind: 'comment',
+      event_uri: post.uri,
+      target_uri: post.rootUri,
+      aggregate_kind: 'comment',
+      event_time: post.createdAt,
+    }))
+
+  for (const engagement of engagements) {
+    if (!insertedEngagementUris.has(engagement.uri)) continue
+    if (!publicTargetRetentionManagedForScope(scope, engagement.author, engagement.subjectUri)) continue
+    rows.push({
+      source_kind: 'engagement',
+      event_uri: engagement.uri,
+      target_uri: engagement.subjectUri,
+      aggregate_kind: engagement.type === 1 ? 'repost' : engagement.type === 2 ? 'like' : 'quote',
+      event_time: engagement.createdAt,
+    })
+  }
+  return rows
 }
 
 export async function getIngestionScope(db: Database): Promise<IngestionScope> {

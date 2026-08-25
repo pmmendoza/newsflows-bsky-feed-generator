@@ -1,8 +1,14 @@
 import assert from 'assert'
 import {
   type IngestionScope,
+  addScopedShadowEvidence,
+  buildRetentionQueueRows,
+  classifyScopedAdmissionRule,
+  emptyScopedShadowCounts,
   publicTargetRetentionManagedForScope,
   shouldAdmitEngagementForScope,
+  shouldAdmitPostForScope,
+  scopedIngestionShadowEnabled,
 } from '../src/util/ingestion-scope'
 
 const participant = 'did:plc:participant'
@@ -25,7 +31,40 @@ assert.equal(shouldAdmitEngagementForScope(scope, randomActor, post(followed), t
 assert.equal(shouldAdmitEngagementForScope(scope, randomActor, post(unrelated), true, false), false)
 assert.equal(publicTargetRetentionManagedForScope(scope, randomActor, post(followed)), true)
 assert.equal(publicTargetRetentionManagedForScope(scope, participant, post(followed)), true)
-assert.equal(publicTargetRetentionManagedForScope(scope, publisher, post(followed)), false)
+assert.equal(publicTargetRetentionManagedForScope(scope, publisher, post(followed)), true)
 assert.equal(publicTargetRetentionManagedForScope(scope, randomActor, post(unrelated)), false)
+assert.equal(classifyScopedAdmissionRule(scope, participant, post(unrelated)), 'participant_actor')
+assert.equal(classifyScopedAdmissionRule(scope, publisher, post(unrelated)), 'publisher_actor')
+assert.equal(classifyScopedAdmissionRule(scope, randomActor, post(publisher)), 'publisher_target')
+assert.equal(classifyScopedAdmissionRule(scope, randomActor, post(followed)), 'followed_target')
+assert.equal(classifyScopedAdmissionRule(scope, randomActor, post(unrelated)), 'discarded')
+assert.equal(shouldAdmitPostForScope(scope, randomActor, post(unrelated), null, true), false, 'reply parent cannot admit when root is unrelated')
+assert.equal(shouldAdmitPostForScope(scope, randomActor, null, post(followed), true), true, 'direct quoted target admits quote post')
+
+const shadow = emptyScopedShadowCounts()
+addScopedShadowEvidence(shadow, scope, participant, post(unrelated), 11)
+addScopedShadowEvidence(shadow, scope, randomActor, post(publisher), 13)
+addScopedShadowEvidence(shadow, scope, randomActor, post(unrelated), 17)
+assert.deepEqual(shadow.participant_actor, { rows: 1, bytes: 11 })
+assert.deepEqual(shadow.publisher_target, { rows: 1, bytes: 13 })
+assert.deepEqual(shadow.discarded, { rows: 1, bytes: 17 })
+
+const queueRows = buildRetentionQueueRows(
+  scope,
+  new Set(['comment-new']),
+  [{ uri: 'comment-new', rootUri: post(followed), author: publisher, createdAt: '2026-08-01T00:00:00Z' }],
+  new Set(['publisher-new']),
+  [
+    { uri: 'publisher-new', subjectUri: post(followed), author: publisher, createdAt: '2026-08-01T00:00:00Z', type: 2 },
+    { uri: 'replayed-existing', subjectUri: post(followed), author: randomActor, createdAt: '2026-08-01T00:00:00Z', type: 2 },
+  ],
+)
+assert.deepEqual(queueRows.map((row) => row.event_uri).sort(), ['comment-new', 'publisher-new'])
+
+delete process.env.FEEDGEN_SCOPED_INGESTION_SHADOW
+assert.equal(scopedIngestionShadowEnabled(), false)
+process.env.FEEDGEN_SCOPED_INGESTION_SHADOW = 'true'
+assert.equal(scopedIngestionShadowEnabled(), true)
+delete process.env.FEEDGEN_SCOPED_INGESTION_SHADOW
 
 console.log('OK: engagement ingestion four-bucket predicate')

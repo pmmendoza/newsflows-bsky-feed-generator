@@ -16,6 +16,8 @@ export type EngagementCompactionResult = {
   cutoff: string
   reactionRows: number
   commentRows: number
+  reactionHasMore: boolean | null
+  commentHasMore: boolean | null
 }
 
 const ENGAGEMENT_COMPACTION_DAYS = 30
@@ -79,18 +81,31 @@ const numDeleted = (res: any): number => {
 
 const countResult = (value: string | number | bigint | null | undefined): number => Number(value ?? 0)
 
-const participantAtEventTime = (tableAlias: 'e' | 'p') => sql.raw(`
+const participantAtEventTime = (authorSql: string, eventTimeSql: string) => sql.raw(`
   EXISTS (
     SELECT 1
     FROM feedgen_ops.subscriber_feed_assignment assignment
     JOIN subscriber participant ON participant.did = assignment.did
     WHERE participant.kind = 'participant'
-      AND assignment.did = ${tableAlias}.author
-      AND assignment.status != 'omni'
-      AND assignment.active_from <= ${tableAlias}."createdAt"::timestamptz
-      AND (assignment.active_until IS NULL OR ${tableAlias}."createdAt"::timestamptz < assignment.active_until)
+      AND assignment.did = ${authorSql}
+      AND assignment.active_from <= ${eventTimeSql}
+      AND (assignment.active_until IS NULL OR ${eventTimeSql} < assignment.active_until)
   )
 `)
+
+async function requireRetentionQueueIndex(db: Database): Promise<void> {
+  const result = await sql<{ valid: boolean }>`
+    SELECT EXISTS (
+      SELECT 1
+      FROM pg_index i
+      WHERE i.indexrelid = to_regclass('feedgen_ops.engagement_retention_queue_event_time_idx')
+        AND i.indisvalid
+    ) AS valid
+  `.execute(db)
+  if (result.rows[0]?.valid !== true) {
+    throw new Error('engagement compaction requires a valid retention-queue event-time index')
+  }
+}
 
 export async function runEngagementCompactionOnce(
   db: Database,
@@ -99,31 +114,34 @@ export async function runEngagementCompactionOnce(
   const cfg = getRetentionConfig()
   const cutoff = new Date(referenceMs - cfg.engagementCompactionDays * 86_400_000).toISOString()
   if (!cfg.engagementCompactionEnabled) {
-    return { mode: 'disabled', cutoff, reactionRows: 0, commentRows: 0 }
+    return { mode: 'disabled', cutoff, reactionRows: 0, commentRows: 0, reactionHasMore: null, commentHasMore: null }
   }
   const batchSize = Math.min(cfg.deleteBatchSize, 50_000)
   if (!Number.isSafeInteger(batchSize) || batchSize <= 0) {
     throw new Error('engagement compaction batch size must be a positive integer')
   }
+  await requireRetentionQueueIndex(db)
+  const candidateLimit = cfg.engagementCompactionDryRun ? batchSize + 1 : batchSize
 
   const reactionCandidates = sql`
-    SELECT e.uri, e."subjectUri" AS target_uri, e.type AS engagement_type, e."indexedAt" AS indexed_at
-    FROM engagement e
-    WHERE e.engagement_retention_managed
-      AND e."indexedAt" < ${cutoff}
-      AND NOT (${participantAtEventTime('e')})
-    ORDER BY e."indexedAt", e.uri
-    LIMIT ${batchSize}
+    SELECT q.event_uri AS uri, q.target_uri, q.aggregate_kind, q.event_time
+    FROM feedgen_ops.engagement_retention_queue q
+    JOIN engagement e ON e.uri = q.event_uri
+    WHERE q.source_kind = 'engagement'
+      AND q.event_time < ${cutoff}::timestamptz
+      AND NOT (${participantAtEventTime('e.author', 'q.event_time')})
+    ORDER BY q.event_time, q.event_uri
+    LIMIT ${candidateLimit}
   `
   const commentCandidates = sql`
-    SELECT p.uri, p."rootUri" AS target_uri, 4::smallint AS engagement_type, p."indexedAt" AS indexed_at
-    FROM post p
-    WHERE p.engagement_retention_managed
-      AND p."rootUri" != ''
-      AND p."indexedAt" < ${cutoff}
-      AND NOT (${participantAtEventTime('p')})
-    ORDER BY p."indexedAt", p.uri
-    LIMIT ${batchSize}
+    SELECT q.event_uri AS uri, q.target_uri, q.aggregate_kind, q.event_time
+    FROM feedgen_ops.engagement_retention_queue q
+    JOIN post p ON p.uri = q.event_uri
+    WHERE q.source_kind = 'comment'
+      AND q.event_time < ${cutoff}::timestamptz
+      AND NOT (${participantAtEventTime('p.author', 'q.event_time')})
+    ORDER BY q.event_time, q.event_uri
+    LIMIT ${candidateLimit}
   `
 
   if (cfg.engagementCompactionDryRun) {
@@ -134,14 +152,17 @@ export async function runEngagementCompactionOnce(
     return {
       mode: 'preview',
       cutoff,
-      reactionRows: countResult(reactions.rows[0]?.count),
-      commentRows: countResult(comments.rows[0]?.count),
+      reactionRows: Math.min(countResult(reactions.rows[0]?.count), batchSize),
+      commentRows: Math.min(countResult(comments.rows[0]?.count), batchSize),
+      reactionHasMore: countResult(reactions.rows[0]?.count) > batchSize,
+      commentHasMore: countResult(comments.rows[0]?.count) > batchSize,
     }
   }
 
   return db.transaction().execute(async (trx) => {
     const compact = async (
       source: 'engagement' | 'post',
+      sourceKind: 'engagement' | 'comment',
       candidates: ReturnType<typeof sql>,
     ): Promise<number> => {
       const result = await sql<{ deleted_count: string }>`
@@ -149,16 +170,16 @@ export async function runEngagementCompactionOnce(
           ${candidates}
           FOR UPDATE SKIP LOCKED
         ), counts AS (
-          SELECT target_uri, engagement_type, count(*)::bigint AS event_count,
-            max(indexed_at::timestamptz) AS compacted_through
+          SELECT target_uri, aggregate_kind, count(*)::bigint AS event_count,
+            max(event_time) AS compacted_through
           FROM candidates
-          GROUP BY target_uri, engagement_type
+          GROUP BY target_uri, aggregate_kind
         ), upserted AS (
           INSERT INTO feedgen_ops.engagement_post_type_aggregate
-            (target_uri, engagement_type, event_count, compacted_through)
-          SELECT target_uri, engagement_type, event_count, compacted_through
+            (target_uri, aggregate_kind, event_count, compacted_through)
+          SELECT target_uri, aggregate_kind, event_count, compacted_through
           FROM counts
-          ON CONFLICT (target_uri, engagement_type) DO UPDATE SET
+          ON CONFLICT (target_uri, aggregate_kind) DO UPDATE SET
             event_count = feedgen_ops.engagement_post_type_aggregate.event_count + EXCLUDED.event_count,
             compacted_through = greatest(
               feedgen_ops.engagement_post_type_aggregate.compacted_through,
@@ -175,21 +196,28 @@ export async function runEngagementCompactionOnce(
         ), deleted_quote_posts AS (
           DELETE FROM post quote_post
           USING candidates
-          WHERE ${source === 'engagement' ? sql<boolean>`candidates.engagement_type = 3` : sql<boolean>`false`}
+          WHERE ${source === 'engagement' ? sql<boolean>`candidates.aggregate_kind = 'quote'` : sql<boolean>`false`}
             AND quote_post.uri = candidates.uri
-            AND quote_post.engagement_retention_managed
           RETURNING quote_post.uri
+        ), dequeued AS (
+          DELETE FROM feedgen_ops.engagement_retention_queue queue
+          USING candidates
+          WHERE queue.source_kind = ${sourceKind}
+            AND queue.event_uri = candidates.uri
+            AND EXISTS (SELECT 1 FROM upserted)
+          RETURNING queue.event_uri
         )
         SELECT count(*)::text AS deleted_count,
-          (SELECT count(*) FROM deleted_quote_posts) AS deleted_quote_posts
+          (SELECT count(*) FROM deleted_quote_posts) AS deleted_quote_posts,
+          (SELECT count(*) FROM dequeued) AS dequeued_count
         FROM deleted
       `.execute(trx)
       return countResult(result.rows[0]?.deleted_count)
     }
 
-    const reactionRows = await compact('engagement', reactionCandidates)
-    const commentRows = await compact('post', commentCandidates)
-    return { mode: 'apply', cutoff, reactionRows, commentRows }
+    const reactionRows = await compact('engagement', 'engagement', reactionCandidates)
+    const commentRows = await compact('post', 'comment', commentCandidates)
+    return { mode: 'apply', cutoff, reactionRows, commentRows, reactionHasMore: null, commentHasMore: null }
   })
 }
 

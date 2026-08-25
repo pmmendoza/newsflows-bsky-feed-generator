@@ -9,6 +9,7 @@ import {
   allowlistRefreshMs,
   restrictPublisherEngagementToSubscribersEnabled,
   scopedIngestionEnabled,
+  scopedIngestionShadowEnabled,
   trackSubscriberActivityEnabled,
 } from '../util/ingestion-scope'
 import { resolvePublisherDidInfo, resolvePublisherDids } from '../util/publisher-dids'
@@ -918,6 +919,7 @@ export default function registerMonitorEndpoints(server: Server, ctx: AppContext
         },
         ingestion: {
           scoped_ingestion_enabled: scopedIngestionEnabled(),
+          scoped_ingestion_shadow_enabled: scopedIngestionShadowEnabled(),
           track_subscriber_activity: trackSubscriberActivityEnabled(),
           publisher_engagement_subscriber_only: restrictPublisherEngagementToSubscribersEnabled(),
           allowlist_refresh_ms: allowlistRefreshMs(),

@@ -16,6 +16,7 @@ export type DatabaseSchema = {
   'feedgen_ops.study_registry': StudyRegistry
   'feedgen_ops.subscriber_feed_assignment': SubscriberFeedAssignment
   'feedgen_ops.engagement_post_type_aggregate': EngagementPostTypeAggregate
+  'feedgen_ops.engagement_retention_queue': EngagementRetentionQueue
   'ranker_prod.feed_current_priority': FeedCurrentPriority
   'ranker_prod.post_politician': PostPolitician
   'ranker_prod.post_political_eligibility': PostPoliticalEligibility
@@ -50,7 +51,6 @@ export type Post = {
   repost_count?: number
   comments_count?: number
   quote_count?: number
-  engagement_retention_managed?: boolean
 }
 
 export type Engagement = {
@@ -67,15 +67,23 @@ export type Engagement = {
   content_time_clamp_reason?: ContentTimeClampReason | null
   content_time_validator_version?: string | null
   author: string
-  engagement_retention_managed?: boolean
 }
 
 export type EngagementPostTypeAggregate = {
   target_uri: string
-  engagement_type: number
+  aggregate_kind: 'repost' | 'like' | 'quote' | 'comment'
   event_count: number | string | bigint
   compacted_through: string | Date
   updated_at?: string | Date
+}
+
+export type EngagementRetentionQueue = {
+  source_kind: 'engagement' | 'comment'
+  event_uri: string
+  target_uri: string
+  aggregate_kind: 'repost' | 'like' | 'quote' | 'comment'
+  event_time: string | Date
+  queued_at?: string | Date
 }
 
 export type Follows = {

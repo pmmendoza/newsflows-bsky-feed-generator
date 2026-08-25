@@ -35,6 +35,7 @@ import { killSwitchDisabled as politicianFilterKillSwitchDisabled } from '../alg
 import { scoreSourceRefreshMs } from './score-source-cache'
 import {
   scopedIngestionEnabled,
+  scopedIngestionShadowEnabled,
   trackSubscriberActivityEnabled,
   restrictPublisherEngagementToSubscribersEnabled,
   allowlistRefreshMs,
@@ -103,6 +104,7 @@ export function buildConfigManifest(cfg: Config) {
     },
     ingestion: {
       scoped_ingestion_enabled: scopedIngestionEnabled(),
+      scoped_ingestion_shadow_enabled: scopedIngestionShadowEnabled(),
       track_subscriber_activity: trackSubscriberActivityEnabled(),
       publisher_engagement_subscriber_only: restrictPublisherEngagementToSubscribersEnabled(),
       allowlist_refresh_ms: allowlistRefreshMs(),
@@ -189,6 +191,7 @@ export const CONFIG_MANIFEST_ENV_KEYS: readonly string[] = [
   'FEEDGEN_RANKER_PROD_FRESHNESS_HOURS',
   'FEEDGEN_SCORE_SOURCE_REFRESH_MS',
   'FEEDGEN_SCOPED_INGESTION',
+  'FEEDGEN_SCOPED_INGESTION_SHADOW',
   'FEEDGEN_TRACK_SUBSCRIBER_ACTIVITY',
   'FEEDGEN_PUBLISHER_ENGAGEMENT_SUBSCRIBER_ONLY',
   'FEEDGEN_ALLOWLIST_REFRESH_MS',

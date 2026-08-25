@@ -1267,30 +1267,45 @@ migrations['013_future_skew_clamped'] = {
 migrations['014_engagement_retention'] = {
   async up(db: Kysely<unknown>) {
     await sql`
-      ALTER TABLE engagement
-        ADD COLUMN engagement_retention_managed boolean NOT NULL DEFAULT false;
-      ALTER TABLE post
-        ADD COLUMN engagement_retention_managed boolean NOT NULL DEFAULT false;
+      SET LOCAL lock_timeout = '5s';
+      SET LOCAL statement_timeout = '30s';
 
       CREATE TABLE feedgen_ops.engagement_post_type_aggregate (
         target_uri text NOT NULL,
-        engagement_type smallint NOT NULL,
+        aggregate_kind text NOT NULL,
         event_count bigint NOT NULL CHECK (event_count >= 0),
         compacted_through timestamptz NOT NULL,
         updated_at timestamptz NOT NULL DEFAULT now(),
-        PRIMARY KEY (target_uri, engagement_type),
-        CONSTRAINT engagement_post_type_aggregate_type_check
-          CHECK (engagement_type IN (1, 2, 3, 4))
+        PRIMARY KEY (target_uri, aggregate_kind),
+        CONSTRAINT engagement_post_type_aggregate_kind_check
+          CHECK (aggregate_kind IN ('repost', 'like', 'quote', 'comment'))
       );
       COMMENT ON TABLE feedgen_ops.engagement_post_type_aggregate IS
-        'Identity-free counts for compacted public reactions (1-3) and root-thread comments/replies (4)';
+        'Identity-free counts for compacted public reactions and root-thread comments/replies';
+
+      CREATE TABLE feedgen_ops.engagement_retention_queue (
+        source_kind text NOT NULL,
+        event_uri text NOT NULL,
+        target_uri text NOT NULL,
+        aggregate_kind text NOT NULL,
+        event_time timestamptz NOT NULL,
+        queued_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (source_kind, event_uri),
+        CONSTRAINT engagement_retention_queue_source_check
+          CHECK (source_kind IN ('engagement', 'comment')),
+        CONSTRAINT engagement_retention_queue_kind_check
+          CHECK (aggregate_kind IN ('repost', 'like', 'quote', 'comment')),
+        CONSTRAINT engagement_retention_queue_source_kind_check
+          CHECK ((source_kind = 'comment') = (aggregate_kind = 'comment'))
+      );
+      CREATE INDEX engagement_retention_queue_event_time_idx
+        ON feedgen_ops.engagement_retention_queue (event_time, event_uri);
     `.execute(db)
   },
   async down(db: Kysely<unknown>) {
     await sql`
+      DROP TABLE feedgen_ops.engagement_retention_queue;
       DROP TABLE feedgen_ops.engagement_post_type_aggregate;
-      ALTER TABLE post DROP COLUMN engagement_retention_managed;
-      ALTER TABLE engagement DROP COLUMN engagement_retention_managed;
     `.execute(db)
   },
 }

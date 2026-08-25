@@ -4,10 +4,13 @@ import {
 } from './lexicon/types/com/atproto/sync/subscribeRepos'
 import { FirehoseSubscriptionBase, getOpsByType } from './util/subscription'
 import {
-  didFromAtUri,
+  addScopedShadowEvidence,
+  buildRetentionQueueRows,
+  emptyScopedShadowCounts,
   getIngestionScope,
-  publicTargetRetentionManagedForScope,
   scopedIngestionEnabled,
+  scopedIngestionShadowEnabled,
+  shouldAdmitPostForScope,
   shouldAdmitEngagementForScope,
   trackSubscriberActivityEnabled,
   restrictPublisherEngagementToSubscribersEnabled,
@@ -18,6 +21,14 @@ import {
   SupportedContentTimeVersion,
   validateContentTime,
 } from './util/content-time'
+
+const recordBytes = (record: unknown): number => {
+  try {
+    return Buffer.byteLength(JSON.stringify(record ?? null), 'utf8')
+  } catch {
+    return 0
+  }
+}
 
 // for saving embedded preview cards
 function isExternalEmbed(embed: any): embed is { external: { uri: string, title: string, description: string } } {
@@ -76,30 +87,25 @@ export class FirehoseSubscription extends FirehoseSubscriptionBase {
     const ops = await getOpsByType(evt)
 
     const scopedIngestion = scopedIngestionEnabled()
+    const scopedIngestionShadow = !scopedIngestion && scopedIngestionShadowEnabled()
     const trackSubscriberActivity = scopedIngestion && trackSubscriberActivityEnabled()
     const restrictPublisherEngagementToSubscribers =
       scopedIngestion && restrictPublisherEngagementToSubscribersEnabled()
 
     const scope =
-      scopedIngestion || trackSubscriberActivity || restrictPublisherEngagementToSubscribers
+      scopedIngestion || scopedIngestionShadow
         ? await getIngestionScope(this.db)
         : null
 
     const shouldStorePost = (create: { author: string; record: any }): boolean => {
       if (!scopedIngestion || !scope) return true
-
-      if (scope.allowlistedAuthorDids.has(create.author)) return true
-
-      const reply = create.record?.reply
-      const rootDid = didFromAtUri(reply?.root?.uri)
-      const parentDid = didFromAtUri(reply?.parent?.uri)
-
-      if (rootDid && scope.allowlistedAuthorDids.has(rootDid)) return true
-      if (parentDid && scope.allowlistedAuthorDids.has(parentDid)) return true
-
-      if (trackSubscriberActivity && scope.observedParticipantDids.has(create.author)) return true
-
-      return false
+      return shouldAdmitPostForScope(
+        scope,
+        create.author,
+        create.record?.reply?.root?.uri,
+        getQuotedRecord(create.record?.embed)?.uri,
+        trackSubscriberActivity,
+      )
     }
 
     const shouldStoreEngagement = (
@@ -125,12 +131,22 @@ export class FirehoseSubscription extends FirehoseSubscriptionBase {
       )
     }
 
-    const publicTargetRetentionManaged = (
-      author: string,
-      subjectUri: string | null | undefined,
-    ): boolean => {
-      if (!scopedIngestion || !scope || scope.publisherDids.has(author)) return false
-      return publicTargetRetentionManagedForScope(scope, author, subjectUri)
+    const shadowCounts = emptyScopedShadowCounts()
+    const shadowRecord = (author: string, targetUri: string | undefined, record: unknown) => {
+      if (!scopedIngestionShadow || !scope) return
+      addScopedShadowEvidence(shadowCounts, scope, author, targetUri, recordBytes(record))
+    }
+
+    for (const create of ops.posts.creates) {
+      const quoted = getQuotedRecord(create.record?.embed)
+      const targetUri = create.record?.reply?.root?.uri ?? quoted?.uri ?? create.uri
+      shadowRecord(create.author, targetUri, create.record)
+    }
+    for (const create of ops.reposts.creates) {
+      shadowRecord(create.author, create.record?.subject?.uri, create.record)
+    }
+    for (const create of ops.likes.creates) {
+      shadowRecord(create.author, create.record?.subject?.uri, create.record)
     }
 
     // This logs the text of every post off the firehose.
@@ -165,10 +181,6 @@ export class FirehoseSubscription extends FirehoseSubscriptionBase {
           content_time_clamp_reason: contentTime.content_time_clamp_reason,
           content_time_validator_version: contentTime.content_time_validator_version,
           author: create.author,
-          engagement_retention_managed: publicTargetRetentionManaged(
-            create.author,
-            create.record.reply?.root?.uri ?? getQuotedRecord(create.record?.embed)?.uri,
-          ),
           text: sanitizeForPostgres(create.record.text),
           rootUri: create.record.reply?.root?.uri || "",
           rootCid: create.record.reply?.root?.cid || "",
@@ -211,10 +223,6 @@ export class FirehoseSubscription extends FirehoseSubscriptionBase {
           content_time_clamp_reason: contentTime.content_time_clamp_reason,
           content_time_validator_version: contentTime.content_time_validator_version,
           author: create.author,
-          engagement_retention_managed: publicTargetRetentionManaged(
-            create.author,
-            create.record.subject.uri,
-          ),
         }
       }).concat(
         ops.likes.creates
@@ -240,10 +248,6 @@ export class FirehoseSubscription extends FirehoseSubscriptionBase {
               content_time_clamp_reason: contentTime.content_time_clamp_reason,
               content_time_validator_version: contentTime.content_time_validator_version,
               author: create.author,
-              engagement_retention_managed: publicTargetRetentionManaged(
-                create.author,
-                create.record.subject.uri,
-              ),
             }
           })
       ).concat(
@@ -272,40 +276,77 @@ export class FirehoseSubscription extends FirehoseSubscriptionBase {
               content_time_clamp_reason: contentTime.content_time_clamp_reason,
               content_time_validator_version: contentTime.content_time_validator_version,
               author: create.author,
-              engagement_retention_managed: publicTargetRetentionManaged(
-                create.author,
-                quoted.uri,
-              ),
             }]
           })
       )
 
-    if (postsToDelete.length > 0) {
-      await this.db
-        .deleteFrom('post')
-        .where('uri', 'in', postsToDelete)
-        .execute()
-    }
-    if (postsToCreate.length > 0) {
-      await this.db
-        .insertInto('post')
-        .values(postsToCreate)
-        .onConflict((oc) => oc.doNothing())
-        .execute()
-    }
+    await this.db.transaction().execute(async (trx) => {
+      if (postsToDelete.length > 0) {
+        await trx.deleteFrom('feedgen_ops.engagement_retention_queue')
+          .where('source_kind', '=', 'comment')
+          .where('event_uri', 'in', postsToDelete)
+          .execute()
+        await trx.deleteFrom('post').where('uri', 'in', postsToDelete).execute()
+      }
+      if (engagementsToDelete.length > 0) {
+        await trx.deleteFrom('feedgen_ops.engagement_retention_queue')
+          .where('source_kind', '=', 'engagement')
+          .where('event_uri', 'in', engagementsToDelete)
+          .execute()
+        await trx.deleteFrom('engagement').where('uri', 'in', engagementsToDelete).execute()
+      }
 
-    if (engagementsToDelete.length > 0) {
-      await this.db
-        .deleteFrom('engagement')
-        .where('uri', 'in', engagementsToDelete)
-        .execute()
-    }
-    if (engagementsToCreate.length > 0) {
-      await this.db
-        .insertInto('engagement')
-        .values(engagementsToCreate)
-        .onConflict((oc) => oc.doNothing())
-        .execute()
+      const insertedPostUris = new Set<string>()
+      if (postsToCreate.length > 0) {
+        const inserted = await trx.insertInto('post')
+          .values(postsToCreate)
+          .onConflict((oc) => oc.doNothing())
+          .returning('uri')
+          .execute()
+        for (const row of inserted) insertedPostUris.add(row.uri)
+      }
+
+      const insertedEngagementUris = new Set<string>()
+      if (engagementsToCreate.length > 0) {
+        const inserted = await trx.insertInto('engagement')
+          .values(engagementsToCreate)
+          .onConflict((oc) => oc.doNothing())
+          .returning('uri')
+          .execute()
+        for (const row of inserted) insertedEngagementUris.add(row.uri)
+      }
+
+      if (scopedIngestion && scope) {
+        const queueRows = buildRetentionQueueRows(
+          scope,
+          insertedPostUris,
+          postsToCreate,
+          insertedEngagementUris,
+          engagementsToCreate,
+        )
+
+        if (queueRows.length > 0) {
+          await trx.insertInto('feedgen_ops.engagement_retention_queue')
+            .values(queueRows)
+            .onConflict((oc) => oc.doNothing())
+            .execute()
+        }
+      }
+    })
+
+    if (scopedIngestionShadow) {
+      const admitted = (['participant_actor', 'publisher_actor', 'publisher_target', 'followed_target'] as const)
+        .reduce((sum, rule) => ({
+          rows: sum.rows + shadowCounts[rule].rows,
+          bytes: sum.bytes + shadowCounts[rule].bytes,
+        }), { rows: 0, bytes: 0 })
+      console.log(JSON.stringify({
+        event: 'scoped_ingestion_shadow',
+        mode: 'observe_only',
+        admitted,
+        discarded: shadowCounts.discarded,
+        rules: shadowCounts,
+      }))
     }
   }
 }
