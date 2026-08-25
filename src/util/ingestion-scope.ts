@@ -65,6 +65,9 @@ export type ScopedAdmissionRule =
 export type ScopedShadowCount = { rows: number; bytes: number }
 export type ScopedShadowCounts = Record<ScopedAdmissionRule, ScopedShadowCount>
 
+const SCOPED_SHADOW_EMIT_INTERVAL_MS = 60_000
+const SCOPED_SHADOW_EMIT_ROW_THRESHOLD = 10_000
+
 export const emptyScopedShadowCounts = (): ScopedShadowCounts => ({
   participant_actor: { rows: 0, bytes: 0 },
   publisher_actor: { rows: 0, bytes: 0 },
@@ -77,12 +80,15 @@ export function classifyScopedAdmissionRule(
   scope: IngestionScope,
   author: string,
   targetUri: string | null | undefined,
+  alternateTargetUri?: string | null,
 ): ScopedAdmissionRule {
   if (scope.observedParticipantDids.has(author)) return 'participant_actor'
   if (scope.publisherDids.has(author)) return 'publisher_actor'
-  const targetDid = didFromAtUri(targetUri)
-  if (targetDid && scope.publisherDids.has(targetDid)) return 'publisher_target'
-  if (targetDid && scope.allowlistedAuthorDids.has(targetDid)) return 'followed_target'
+  const targetDids = [targetUri, alternateTargetUri]
+    .map(didFromAtUri)
+    .filter((did): did is string => did !== null)
+  if (targetDids.some((did) => scope.publisherDids.has(did))) return 'publisher_target'
+  if (targetDids.some((did) => scope.allowlistedAuthorDids.has(did))) return 'followed_target'
   return 'discarded'
 }
 
@@ -92,10 +98,49 @@ export function addScopedShadowEvidence(
   author: string,
   targetUri: string | null | undefined,
   bytes: number,
+  alternateTargetUri?: string | null,
 ): void {
-  const rule = classifyScopedAdmissionRule(scope, author, targetUri)
+  const rule = classifyScopedAdmissionRule(scope, author, targetUri, alternateTargetUri)
   counts[rule].rows += 1
   counts[rule].bytes += bytes
+}
+
+export class ScopedShadowEvidenceAccumulator {
+  private counts = emptyScopedShadowCounts()
+  private windowStartedAtMs: number | null = null
+  private rows = 0
+
+  constructor(
+    private readonly emitIntervalMs = SCOPED_SHADOW_EMIT_INTERVAL_MS,
+    private readonly emitRowThreshold = SCOPED_SHADOW_EMIT_ROW_THRESHOLD,
+  ) {}
+
+  add(
+    scope: IngestionScope,
+    author: string,
+    targetUri: string | null | undefined,
+    bytes: number,
+    alternateTargetUri?: string | null,
+    nowMs = Date.now(),
+  ): void {
+    if (this.windowStartedAtMs === null) this.windowStartedAtMs = nowMs
+    addScopedShadowEvidence(this.counts, scope, author, targetUri, bytes, alternateTargetUri)
+    this.rows += 1
+  }
+
+  takeIfDue(nowMs = Date.now()): ScopedShadowCounts | null {
+    if (this.windowStartedAtMs === null || this.rows === 0) return null
+    if (
+      this.rows < this.emitRowThreshold
+      && nowMs - this.windowStartedAtMs < this.emitIntervalMs
+    ) return null
+
+    const snapshot = this.counts
+    this.counts = emptyScopedShadowCounts()
+    this.windowStartedAtMs = null
+    this.rows = 0
+    return snapshot
+  }
 }
 
 export function shouldAdmitEngagementForScope(
@@ -129,8 +174,10 @@ export function shouldAdmitPostForScope(
   trackObservedParticipantActivity: boolean,
 ): boolean {
   if (scope.allowlistedAuthorDids.has(author)) return true
-  const targetDid = didFromAtUri(rootUri ?? quotedUri)
-  if (targetDid && scope.allowlistedAuthorDids.has(targetDid)) return true
+  const targetDids = [rootUri, quotedUri]
+    .map(didFromAtUri)
+    .filter((did): did is string => did !== null)
+  if (targetDids.some((did) => scope.allowlistedAuthorDids.has(did))) return true
   return trackObservedParticipantActivity && scope.observedParticipantDids.has(author)
 }
 

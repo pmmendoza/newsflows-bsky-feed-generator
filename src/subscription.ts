@@ -4,10 +4,9 @@ import {
 } from './lexicon/types/com/atproto/sync/subscribeRepos'
 import { FirehoseSubscriptionBase, getOpsByType } from './util/subscription'
 import {
-  addScopedShadowEvidence,
   buildRetentionQueueRows,
-  emptyScopedShadowCounts,
   getIngestionScope,
+  ScopedShadowEvidenceAccumulator,
   scopedIngestionEnabled,
   scopedIngestionShadowEnabled,
   shouldAdmitPostForScope,
@@ -69,6 +68,8 @@ function sanitizeForPostgres(text: string | null | undefined): string {
 }
 
 export class FirehoseSubscription extends FirehoseSubscriptionBase {
+  private readonly scopedShadowEvidence = new ScopedShadowEvidenceAccumulator()
+
   async handleEvent(evt: RepoEvent) {
     if (!isCommit(evt)) return
 
@@ -131,22 +132,36 @@ export class FirehoseSubscription extends FirehoseSubscriptionBase {
       )
     }
 
-    const shadowCounts = emptyScopedShadowCounts()
-    const shadowRecord = (author: string, targetUri: string | undefined, record: unknown) => {
+    const shadowRecord = (
+      author: string,
+      targetUri: string | undefined,
+      alternateTargetUri: string | undefined,
+      record: unknown,
+    ) => {
       if (!scopedIngestionShadow || !scope) return
-      addScopedShadowEvidence(shadowCounts, scope, author, targetUri, recordBytes(record))
+      this.scopedShadowEvidence.add(
+        scope,
+        author,
+        targetUri,
+        recordBytes(record),
+        alternateTargetUri,
+      )
     }
 
     for (const create of ops.posts.creates) {
       const quoted = getQuotedRecord(create.record?.embed)
-      const targetUri = create.record?.reply?.root?.uri ?? quoted?.uri ?? create.uri
-      shadowRecord(create.author, targetUri, create.record)
+      shadowRecord(
+        create.author,
+        create.record?.reply?.root?.uri ?? create.uri,
+        quoted?.uri,
+        create.record,
+      )
     }
     for (const create of ops.reposts.creates) {
-      shadowRecord(create.author, create.record?.subject?.uri, create.record)
+      shadowRecord(create.author, create.record?.subject?.uri, undefined, create.record)
     }
     for (const create of ops.likes.creates) {
-      shadowRecord(create.author, create.record?.subject?.uri, create.record)
+      shadowRecord(create.author, create.record?.subject?.uri, undefined, create.record)
     }
 
     // This logs the text of every post off the firehose.
@@ -335,6 +350,8 @@ export class FirehoseSubscription extends FirehoseSubscriptionBase {
     })
 
     if (scopedIngestionShadow) {
+      const shadowCounts = this.scopedShadowEvidence.takeIfDue()
+      if (!shadowCounts) return
       const admitted = (['participant_actor', 'publisher_actor', 'publisher_target', 'followed_target'] as const)
         .reduce((sum, rule) => ({
           rows: sum.rows + shadowCounts[rule].rows,

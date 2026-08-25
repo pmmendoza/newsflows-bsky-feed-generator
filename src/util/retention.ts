@@ -198,6 +198,12 @@ export async function runEngagementCompactionOnce(
           USING candidates
           WHERE ${source === 'engagement' ? sql<boolean>`candidates.aggregate_kind = 'quote'` : sql<boolean>`false`}
             AND quote_post.uri = candidates.uri
+            AND NOT EXISTS (
+              SELECT 1
+              FROM feedgen_ops.engagement_retention_queue comment_queue
+              WHERE comment_queue.source_kind = 'comment'
+                AND comment_queue.event_uri = candidates.uri
+            )
           RETURNING quote_post.uri
         ), dequeued AS (
           DELETE FROM feedgen_ops.engagement_retention_queue queue

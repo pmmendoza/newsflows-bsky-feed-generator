@@ -1,6 +1,7 @@
 import assert from 'assert'
 import {
   type IngestionScope,
+  ScopedShadowEvidenceAccumulator,
   addScopedShadowEvidence,
   buildRetentionQueueRows,
   classifyScopedAdmissionRule,
@@ -40,6 +41,11 @@ assert.equal(classifyScopedAdmissionRule(scope, randomActor, post(followed)), 'f
 assert.equal(classifyScopedAdmissionRule(scope, randomActor, post(unrelated)), 'discarded')
 assert.equal(shouldAdmitPostForScope(scope, randomActor, post(unrelated), null, true), false, 'reply parent cannot admit when root is unrelated')
 assert.equal(shouldAdmitPostForScope(scope, randomActor, null, post(followed), true), true, 'direct quoted target admits quote post')
+assert.equal(
+  shouldAdmitPostForScope(scope, randomActor, post(unrelated), post(followed), true),
+  true,
+  'quote-reply admits when quoted target is allowlisted even if root is unrelated',
+)
 
 const shadow = emptyScopedShadowCounts()
 addScopedShadowEvidence(shadow, scope, participant, post(unrelated), 11)
@@ -48,6 +54,21 @@ addScopedShadowEvidence(shadow, scope, randomActor, post(unrelated), 17)
 assert.deepEqual(shadow.participant_actor, { rows: 1, bytes: 11 })
 assert.deepEqual(shadow.publisher_target, { rows: 1, bytes: 13 })
 assert.deepEqual(shadow.discarded, { rows: 1, bytes: 17 })
+
+const accumulatedShadow = new ScopedShadowEvidenceAccumulator(60_000, 2)
+accumulatedShadow.add(scope, randomActor, post(unrelated), 19, post(followed), 1_000)
+assert.equal(accumulatedShadow.takeIfDue(1_001), null, 'shadow evidence is not emitted per record')
+accumulatedShadow.add(scope, randomActor, post(unrelated), 23, undefined, 1_002)
+assert.deepEqual(accumulatedShadow.takeIfDue(1_002), {
+  participant_actor: { rows: 0, bytes: 0 },
+  publisher_actor: { rows: 0, bytes: 0 },
+  publisher_target: { rows: 0, bytes: 0 },
+  followed_target: { rows: 1, bytes: 19 },
+  discarded: { rows: 1, bytes: 23 },
+}, 'shadow evidence emits at the bounded row threshold and resets')
+assert.equal(accumulatedShadow.takeIfDue(1_002), null)
+accumulatedShadow.add(scope, randomActor, post(publisher), 29, undefined, 2_000)
+assert.deepEqual(accumulatedShadow.takeIfDue(62_000)?.publisher_target, { rows: 1, bytes: 29 }, 'shadow evidence emits after the interval')
 
 const queueRows = buildRetentionQueueRows(
   scope,
@@ -60,6 +81,19 @@ const queueRows = buildRetentionQueueRows(
   ],
 )
 assert.deepEqual(queueRows.map((row) => row.event_uri).sort(), ['comment-new', 'publisher-new'])
+
+const quoteReplyRows = buildRetentionQueueRows(
+  scope,
+  new Set(['quote-reply']),
+  [{ uri: 'quote-reply', rootUri: post(followed), author: randomActor, createdAt: '2026-08-01T00:00:00Z' }],
+  new Set(['quote-reply']),
+  [{ uri: 'quote-reply', subjectUri: post(publisher), author: randomActor, createdAt: '2026-08-01T00:00:00Z', type: 3 }],
+)
+assert.deepEqual(
+  quoteReplyRows.map((row) => [row.source_kind, row.aggregate_kind]),
+  [['comment', 'comment'], ['engagement', 'quote']],
+  'quote-reply queues both independent aggregate contributions',
+)
 
 delete process.env.FEEDGEN_SCOPED_INGESTION_SHADOW
 assert.equal(scopedIngestionShadowEnabled(), false)

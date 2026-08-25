@@ -39,6 +39,7 @@ async function main() {
         ('outsider-old-1', 'at://target/post/1', 2, ${daysAgo(1)}, ${daysAgo(31)}, 'did:outsider-1'),
         ('outsider-old-2', 'at://target/post/1', 2, ${daysAgo(32)}, ${daysAgo(32)}, 'did:outsider-2'),
         ('outsider-quote', 'at://target/post/1', 3, ${daysAgo(31)}, ${daysAgo(31)}, 'did:outsider-1'),
+        ('outsider-quote-reply', 'at://target/post/2', 3, ${daysAgo(60)}, ${daysAgo(60)}, 'did:outsider-1'),
         ('outsider-recent', 'at://target/post/1', 2, ${daysAgo(60)}, ${daysAgo(29)}, 'did:outsider-3'),
         ('historical-unmanaged', 'at://target/post/1', 2, ${daysAgo(60)}, ${daysAgo(60)}, 'did:outsider-4')
     `.execute(db)
@@ -47,6 +48,7 @@ async function main() {
         ('participant-comment', 'at://target/post/1', ${daysAgo(31)}, ${daysAgo(31)}, 'did:participant'),
         ('outsider-comment', 'at://target/post/1', ${daysAgo(31)}, ${daysAgo(31)}, 'did:outsider-1'),
         ('outsider-quote', '', ${daysAgo(31)}, ${daysAgo(31)}, 'did:outsider-1'),
+        ('outsider-quote-reply', 'at://target/post/3', ${daysAgo(60)}, ${daysAgo(60)}, 'did:outsider-1'),
         ('recent-comment', 'at://target/post/1', ${daysAgo(60)}, ${daysAgo(29)}, 'did:outsider-2')
     `.execute(db)
     await sql`
@@ -57,9 +59,11 @@ async function main() {
         ('engagement', 'outsider-old-1', 'at://target/post/1', 'like', ${daysAgo(31)}),
         ('engagement', 'outsider-old-2', 'at://target/post/1', 'like', ${daysAgo(32)}),
         ('engagement', 'outsider-quote', 'at://target/post/1', 'quote', ${daysAgo(31)}),
+        ('engagement', 'outsider-quote-reply', 'at://target/post/2', 'quote', ${daysAgo(60)}),
         ('engagement', 'outsider-recent', 'at://target/post/1', 'like', ${daysAgo(29)}),
         ('comment', 'participant-comment', 'at://target/post/1', 'comment', ${daysAgo(31)}),
         ('comment', 'outsider-comment', 'at://target/post/1', 'comment', ${daysAgo(31)}),
+        ('comment', 'outsider-quote-reply', 'at://target/post/3', 'comment', ${daysAgo(60)}),
         ('comment', 'recent-comment', 'at://target/post/1', 'comment', ${daysAgo(29)}),
         ('engagement', 'orphan-event', 'at://target/post/1', 'like', ${daysAgo(90)})
     `.execute(db)
@@ -67,15 +71,17 @@ async function main() {
     const preview = await runEngagementCompactionOnce(db as any, referenceMs)
     assert.deepEqual(
       { reactions: preview.reactionRows, reactionHasMore: preview.reactionHasMore, comments: preview.commentRows, commentHasMore: preview.commentHasMore },
-      { reactions: 2, reactionHasMore: true, comments: 1, commentHasMore: false },
+      { reactions: 2, reactionHasMore: true, comments: 2, commentHasMore: false },
     )
-    assert.equal(Number((await sql<{ count: string }>`SELECT count(*)::text AS count FROM engagement`.execute(db)).rows[0].count), 7)
+    assert.equal(Number((await sql<{ count: string }>`SELECT count(*)::text AS count FROM engagement`.execute(db)).rows[0].count), 8)
 
     process.env.FEEDGEN_ENGAGEMENT_COMPACTION_DRY_RUN = 'false'
     const first = await runEngagementCompactionOnce(db as any, referenceMs)
-    assert.deepEqual({ reactions: first.reactionRows, comments: first.commentRows }, { reactions: 2, comments: 1 })
+    assert.deepEqual({ reactions: first.reactionRows, comments: first.commentRows }, { reactions: 2, comments: 2 })
     const second = await runEngagementCompactionOnce(db as any, referenceMs)
     assert.deepEqual({ reactions: second.reactionRows, comments: second.commentRows }, { reactions: 2, comments: 0 })
+    const third = await runEngagementCompactionOnce(db as any, referenceMs)
+    assert.deepEqual({ reactions: third.reactionRows, comments: third.commentRows }, { reactions: 1, comments: 0 })
 
     const reactionUris = (await sql<{ uri: string }>`SELECT uri FROM engagement ORDER BY uri`.execute(db)).rows.map((row) => row.uri)
     assert.deepEqual(reactionUris, ['historical-unmanaged', 'outsider-recent', 'participant-old'])
@@ -83,13 +89,27 @@ async function main() {
     assert.deepEqual(postUris, ['participant-comment', 'recent-comment'])
 
     const aggregates = (await sql<{ aggregate_kind: string; event_count: string }>`
-      SELECT aggregate_kind, event_count::text FROM feedgen_ops.engagement_post_type_aggregate ORDER BY aggregate_kind
+      SELECT aggregate_kind, sum(event_count)::text AS event_count
+      FROM feedgen_ops.engagement_post_type_aggregate
+      GROUP BY aggregate_kind
+      ORDER BY aggregate_kind
     `.execute(db)).rows
     assert.deepEqual(aggregates, [
-      { aggregate_kind: 'comment', event_count: '1' },
+      { aggregate_kind: 'comment', event_count: '2' },
       { aggregate_kind: 'like', event_count: '3' },
-      { aggregate_kind: 'quote', event_count: '1' },
+      { aggregate_kind: 'quote', event_count: '2' },
     ])
+    const quoteReplyAggregates = (await sql<{ target_uri: string; aggregate_kind: string; event_count: string }>`
+      SELECT target_uri, aggregate_kind, event_count::text
+      FROM feedgen_ops.engagement_post_type_aggregate
+      WHERE (target_uri = 'at://target/post/2' AND aggregate_kind = 'quote')
+         OR (target_uri = 'at://target/post/3' AND aggregate_kind = 'comment')
+      ORDER BY aggregate_kind
+    `.execute(db)).rows
+    assert.deepEqual(quoteReplyAggregates, [
+      { target_uri: 'at://target/post/3', aggregate_kind: 'comment', event_count: '1' },
+      { target_uri: 'at://target/post/2', aggregate_kind: 'quote', event_count: '1' },
+    ], 'quote-reply contributes both comment and quote aggregates')
 
     const repeated = await runEngagementCompactionOnce(db as any, referenceMs)
     assert.deepEqual({ reactions: repeated.reactionRows, comments: repeated.commentRows }, { reactions: 0, comments: 0 })
