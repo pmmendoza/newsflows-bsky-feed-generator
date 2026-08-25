@@ -90,14 +90,17 @@ export async function getIngestionScope(db: Database): Promise<IngestionScope> {
 
     const activeAt = new Date()
     const observedRows = await db
-      .selectFrom('feedgen_ops.study_registry')
-      .select('did')
-      .where('status', 'not like', '%:stop_tracking')
-      .where('active_from', '<=', activeAt)
-      .where((eb) => eb.or([
-        eb('active_until', 'is', null),
-        eb('active_until', '>', activeAt),
-      ]))
+      .selectFrom('subscriber as subscriber')
+      .innerJoin(
+        'feedgen_ops.subscriber_feed_assignment as assignment',
+        'assignment.did',
+        'subscriber.did',
+      )
+      .select('subscriber.did as did')
+      .distinct()
+      .where('subscriber.kind', '=', 'participant')
+      .where('assignment.active_from', '<=', activeAt)
+      .where('assignment.active_until', 'is', null)
       .execute()
     const observedParticipantDids = new Set(observedRows.map((row) => row.did))
 
