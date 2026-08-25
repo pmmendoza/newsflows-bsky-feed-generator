@@ -6,6 +6,7 @@ import { FirehoseSubscriptionBase, getOpsByType } from './util/subscription'
 import {
   didFromAtUri,
   getIngestionScope,
+  publicTargetRetentionManagedForScope,
   scopedIngestionEnabled,
   shouldAdmitEngagementForScope,
   trackSubscriberActivityEnabled,
@@ -124,6 +125,14 @@ export class FirehoseSubscription extends FirehoseSubscriptionBase {
       )
     }
 
+    const publicTargetRetentionManaged = (
+      author: string,
+      subjectUri: string | null | undefined,
+    ): boolean => {
+      if (!scopedIngestion || !scope || scope.publisherDids.has(author)) return false
+      return publicTargetRetentionManagedForScope(scope, author, subjectUri)
+    }
+
     // This logs the text of every post off the firehose.
     // Just for fun :)
     // Delete before actually using
@@ -156,6 +165,10 @@ export class FirehoseSubscription extends FirehoseSubscriptionBase {
           content_time_clamp_reason: contentTime.content_time_clamp_reason,
           content_time_validator_version: contentTime.content_time_validator_version,
           author: create.author,
+          engagement_retention_managed: publicTargetRetentionManaged(
+            create.author,
+            create.record.reply?.root?.uri ?? getQuotedRecord(create.record?.embed)?.uri,
+          ),
           text: sanitizeForPostgres(create.record.text),
           rootUri: create.record.reply?.root?.uri || "",
           rootCid: create.record.reply?.root?.cid || "",
@@ -198,6 +211,10 @@ export class FirehoseSubscription extends FirehoseSubscriptionBase {
           content_time_clamp_reason: contentTime.content_time_clamp_reason,
           content_time_validator_version: contentTime.content_time_validator_version,
           author: create.author,
+          engagement_retention_managed: publicTargetRetentionManaged(
+            create.author,
+            create.record.subject.uri,
+          ),
         }
       }).concat(
         ops.likes.creates
@@ -223,6 +240,10 @@ export class FirehoseSubscription extends FirehoseSubscriptionBase {
               content_time_clamp_reason: contentTime.content_time_clamp_reason,
               content_time_validator_version: contentTime.content_time_validator_version,
               author: create.author,
+              engagement_retention_managed: publicTargetRetentionManaged(
+                create.author,
+                create.record.subject.uri,
+              ),
             }
           })
       ).concat(
@@ -251,6 +272,10 @@ export class FirehoseSubscription extends FirehoseSubscriptionBase {
               content_time_clamp_reason: contentTime.content_time_clamp_reason,
               content_time_validator_version: contentTime.content_time_validator_version,
               author: create.author,
+              engagement_retention_managed: publicTargetRetentionManaged(
+                create.author,
+                quoted.uri,
+              ),
             }]
           })
       )

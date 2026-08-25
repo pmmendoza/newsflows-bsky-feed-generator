@@ -1264,6 +1264,37 @@ migrations['013_future_skew_clamped'] = {
   },
 }
 
+migrations['014_engagement_retention'] = {
+  async up(db: Kysely<unknown>) {
+    await sql`
+      ALTER TABLE engagement
+        ADD COLUMN engagement_retention_managed boolean NOT NULL DEFAULT false;
+      ALTER TABLE post
+        ADD COLUMN engagement_retention_managed boolean NOT NULL DEFAULT false;
+
+      CREATE TABLE feedgen_ops.engagement_post_type_aggregate (
+        target_uri text NOT NULL,
+        engagement_type smallint NOT NULL,
+        event_count bigint NOT NULL CHECK (event_count >= 0),
+        compacted_through timestamptz NOT NULL,
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (target_uri, engagement_type),
+        CONSTRAINT engagement_post_type_aggregate_type_check
+          CHECK (engagement_type IN (1, 2, 3, 4))
+      );
+      COMMENT ON TABLE feedgen_ops.engagement_post_type_aggregate IS
+        'Identity-free counts for compacted public reactions (1-3) and root-thread comments/replies (4)';
+    `.execute(db)
+  },
+  async down(db: Kysely<unknown>) {
+    await sql`
+      DROP TABLE feedgen_ops.engagement_post_type_aggregate;
+      ALTER TABLE post DROP COLUMN engagement_retention_managed;
+      ALTER TABLE engagement DROP COLUMN engagement_retention_managed;
+    `.execute(db)
+  },
+}
+
 export async function validateContentTimeConstraints(db: Kysely<unknown>) {
   // Validation scans existing rows without holding the stronger ADD-CONSTRAINT
   // lock. Keep bounded timeouts so a busy production table fails safely and can

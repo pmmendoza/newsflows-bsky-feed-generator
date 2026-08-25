@@ -73,6 +73,16 @@ export function shouldAdmitEngagementForScope(
   return trackObservedParticipantActivity && scope.observedParticipantDids.has(author)
 }
 
+export function publicTargetRetentionManagedForScope(
+  scope: IngestionScope,
+  author: string,
+  subjectUri: string | null | undefined,
+): boolean {
+  if (scope.publisherDids.has(author)) return false
+  const subjectDid = didFromAtUri(subjectUri)
+  return Boolean(subjectDid && scope.allowlistedAuthorDids.has(subjectDid))
+}
+
 export async function getIngestionScope(db: Database): Promise<IngestionScope> {
   const now = Date.now()
   const refreshMs = allowlistRefreshMs()

@@ -1,6 +1,7 @@
 import assert from 'assert'
 import {
   type IngestionScope,
+  publicTargetRetentionManagedForScope,
   shouldAdmitEngagementForScope,
 } from '../src/util/ingestion-scope'
 
@@ -22,5 +23,9 @@ assert.equal(shouldAdmitEngagementForScope(scope, publisher, post(unrelated), tr
 assert.equal(shouldAdmitEngagementForScope(scope, randomActor, post(publisher), true, false), true)
 assert.equal(shouldAdmitEngagementForScope(scope, randomActor, post(followed), true, false), true)
 assert.equal(shouldAdmitEngagementForScope(scope, randomActor, post(unrelated), true, false), false)
+assert.equal(publicTargetRetentionManagedForScope(scope, randomActor, post(followed)), true)
+assert.equal(publicTargetRetentionManagedForScope(scope, participant, post(followed)), true)
+assert.equal(publicTargetRetentionManagedForScope(scope, publisher, post(followed)), false)
+assert.equal(publicTargetRetentionManagedForScope(scope, randomActor, post(unrelated)), false)
 
 console.log('OK: engagement ingestion four-bucket predicate')

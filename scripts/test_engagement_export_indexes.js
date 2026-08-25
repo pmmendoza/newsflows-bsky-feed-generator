@@ -30,5 +30,14 @@ assertIndex('post_comment_rootdid_content_time_idx', [
   'WHERE "rootUri" <> \'\'',
   "content_time_status = 'source_valid'",
 ])
+assertIndex('engagement_retention_candidates_idx', [
+  'ON engagement ("indexedAt", uri)',
+  'WHERE engagement_retention_managed',
+])
+assertIndex('post_comment_retention_candidates_idx', [
+  'ON post ("indexedAt", uri)',
+  'WHERE engagement_retention_managed',
+  '"rootUri" <> \'\'',
+])
 
 console.log('engagement export index SQL shape passed')

@@ -928,6 +928,9 @@ export default function registerMonitorEndpoints(server: Server, ctx: AppContext
           post_retention_days: retention.postRetentionDays,
           engagement_retention_days: retention.engagementRetentionDays,
           delete_batch_size: retention.deleteBatchSize,
+          engagement_compaction_enabled: retention.engagementCompactionEnabled,
+          engagement_compaction_dry_run: retention.engagementCompactionDryRun,
+          engagement_compaction_days: retention.engagementCompactionDays,
         },
         engagement: {
           time_hours: getEngagementTimeHours(),

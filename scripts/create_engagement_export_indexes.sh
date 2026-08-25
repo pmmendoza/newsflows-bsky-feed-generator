@@ -37,6 +37,14 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS post_comment_rootdid_createdat_idx
 CREATE INDEX CONCURRENTLY IF NOT EXISTS post_comment_rootdid_content_time_idx
   ON post (split_part("rootUri"::text, '/', 3), content_time_utc)
   WHERE "rootUri" <> '' AND content_time_status = 'source_valid';
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS engagement_retention_candidates_idx
+  ON engagement ("indexedAt", uri)
+  WHERE engagement_retention_managed;
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS post_comment_retention_candidates_idx
+  ON post ("indexedAt", uri)
+  WHERE engagement_retention_managed AND "rootUri" <> '';
 SQL
 
 echo "Index creation commands submitted successfully."

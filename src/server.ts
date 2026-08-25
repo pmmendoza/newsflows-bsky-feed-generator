@@ -19,7 +19,7 @@ import { AppContext, Config } from './config'
 import wellKnown from './well-known'
 import { setupFollowsUpdateScheduler, setupEngagmentUpdateScheduler, setupDailyFullSyncScheduler, setupRetentionScheduler, setupScoreSourceCacheScheduler, stopAllSchedulers, followsUpdateIntervalMs, retentionIntervalMs } from './util/scheduled-updater'
 import { startFeedCatalogListener, stopFeedCatalogListener } from './util/catalog-listener'
-import { isRetentionSchedulerEnabledStrict } from './util/retention'
+import { isEngagementCompactionEnabledStrict, isRetentionSchedulerEnabledStrict } from './util/retention'
 import { recordConfigActivation as persistConfigActivation } from './util/config-activation'
 import registerConfigActivationAdminEndpoint from './methods/config-activation-admin'
 import { refreshScoreSourceCache } from './util/score-source-cache'
@@ -177,7 +177,7 @@ export class FeedGenerator {
     setupDailyFullSyncScheduler(this.db)
 
     // Optional retention (TTL deletes) to bound storage growth
-    if (isRetentionSchedulerEnabledStrict()) {
+    if (isRetentionSchedulerEnabledStrict() || isEngagementCompactionEnabledStrict()) {
       const retentionInterval = retentionIntervalMs()
       console.log(`[${new Date().toISOString()}] - Retention enabled; running every ${Math.round(retentionInterval / 1000 / 60)} minutes`)
       setupRetentionScheduler(this.db, retentionInterval)
