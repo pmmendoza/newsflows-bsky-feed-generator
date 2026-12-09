@@ -81,7 +81,7 @@ async function main() {
     const migrationSource = fs.readFileSync(
       path.join(__dirname, '../src/db/migrations.ts'),
       'utf8',
-    ).split("migrations['005_canonical_link_columns'] =", 2)[1]
+    ).split("migrations['005_canonical_link_columns'] =", 2)[1].split('\nmigrations[', 1)[0]
     assert(migrationSource.includes("ADD COLUMN IF NOT EXISTS link_uri varchar NOT NULL DEFAULT ''"))
     assert(!migrationSource.includes('UPDATE public.post'))
     assert(!migrationSource.includes('UPDATE research_archive.post_snapshot'))
@@ -268,6 +268,94 @@ async function main() {
       }),
       /link-column conflict at post uri=at:\/\/legacy-1 field=link_uri\/linkUrl/,
     )
+
+    // The claim function must return text from the canonical varchar columns.
+    // Use real migrated columns so a text-only queue fixture cannot mask a mismatch.
+    const queueMigration = migrations['015_publisher_embedding_queue']
+    const down = queueMigration.down
+    assert(down)
+    await sql`CREATE SCHEMA IF NOT EXISTS feedgen_ops`.execute(db)
+    const claimOwner = '00000000-0000-4000-8000-000000000001'
+    for (let pass = 0; pass < 2; pass += 1) {
+      await db.transaction().execute((trx) => queueMigration.up(trx))
+      await sql`INSERT INTO feedgen_ops.embedding_queue_publisher VALUES ('did:legacy')`.execute(db)
+      await sql`
+        UPDATE public.post
+        SET text = ${`changed post ${pass}`}
+        WHERE uri = 'at://legacy-2'
+      `.execute(db)
+      const claimed = await sql<{
+        revision: string
+        link_title: string
+        link_description: string
+        link_uri: string
+      }>`
+        SELECT revision, link_title, link_description, link_uri
+        FROM feedgen_ops.claim_publisher_embeddings(${claimOwner}::uuid, 1, ARRAY['did:legacy']::varchar[])
+      `.execute(db)
+      assert.equal(claimed.rows.length, 1)
+      const [job] = claimed.rows
+      assert.equal(job.link_title, 'Legacy title 2')
+      assert.equal(job.link_description, 'Legacy description 2')
+      assert.equal(job.link_uri, 'https://example.com/2')
+      const emptyClaim = await sql`
+        SELECT uri FROM feedgen_ops.claim_publisher_embeddings(
+          ${claimOwner}::uuid, 0, ARRAY['did:other']::varchar[]
+        )
+      `.execute(db)
+      assert.equal(emptyClaim.rows.length, 0)
+      const acked = await sql<{ count: string }>`
+        SELECT feedgen_ops.ack_publisher_embeddings(${claimOwner}::uuid, ARRAY[${job.revision}]::bigint[]) AS count
+      `.execute(db)
+      assert.equal(acked.rows[0].count, '1')
+      await sql`
+        UPDATE public.post SET "indexedAt" = 'bad-receipt' WHERE uri = 'at://legacy-3'
+      `.execute(db)
+      const quarantined = await sql<{ quarantined: boolean }>`
+        SELECT NOT isfinite(ready_at) AS quarantined
+        FROM feedgen_ops.embedding_queue
+        WHERE uri = 'at://legacy-3'
+      `.execute(db)
+      assert.equal(quarantined.rows[0]?.quarantined, true)
+      const invalidClaim = await sql`
+        SELECT uri FROM feedgen_ops.claim_publisher_embeddings(
+          ${claimOwner}::uuid, 1, ARRAY['did:legacy']::varchar[]
+        )
+      `.execute(db)
+      assert.equal(invalidClaim.rows.length, 0)
+      await db.transaction().execute(async (trx) => {
+        await sql`SET LOCAL DateStyle = 'ISO, MDY'`.execute(trx)
+        await sql`
+          UPDATE public.post SET "indexedAt" = '02/13/2026' WHERE uri = 'at://legacy-3'
+        `.execute(trx)
+      })
+      const resumedClaim = await db.transaction().execute(async (trx) => {
+        await sql`SET LOCAL DateStyle = 'ISO, DMY'`.execute(trx)
+        return sql<{ revision: string; created_at_ns: string }>`
+          SELECT revision, created_at_ns FROM feedgen_ops.claim_publisher_embeddings(
+            ${claimOwner}::uuid, 1, ARRAY['did:legacy']::varchar[]
+          )
+        `.execute(trx)
+      })
+      assert.equal(resumedClaim.rows.length, 1)
+      assert.equal(
+        BigInt(resumedClaim.rows[0].created_at_ns),
+        BigInt(Date.parse('2026-02-13T00:00:00Z')) * BigInt(1_000_000),
+      )
+      await sql`
+        SELECT feedgen_ops.ack_publisher_embeddings(
+          ${claimOwner}::uuid, ARRAY[${resumedClaim.rows[0].revision}]::bigint[]
+        )
+      `.execute(db)
+      await sql`
+        UPDATE feedgen_ops.embedding_queue_publisher
+        SET capture_until = statement_timestamp() - interval '1 second'
+      `.execute(db)
+      await sql`UPDATE public.post SET text = 'after expiration' WHERE uri = 'at://legacy-2'`.execute(db)
+      const expiredCapture = await sql`SELECT uri FROM feedgen_ops.embedding_queue`.execute(db)
+      assert.equal(expiredCapture.rows.length, 0)
+      await db.transaction().execute((trx) => down(trx))
+    }
 
     console.log('rolling canonical link column migration/backfill rehearsal passed')
   } finally {
