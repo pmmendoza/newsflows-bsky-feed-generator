@@ -1,5 +1,5 @@
 import { Database } from '../db'
-import { sql } from 'kysely'
+import { RawBuilder, sql } from 'kysely'
 import { ContentTimeClampReason, ContentTimeStatus } from '../db/schema'
 
 export const CONTENT_TIME_VALIDATOR_VERSION_V1 = 'newsflows-content-time/v1'
@@ -28,6 +28,21 @@ function contentTimeRef(alias: string, column: string) {
   return sql.ref(`${alias}.${column}`)
 }
 
+function contentTimeCastableSql(contentTime: RawBuilder<unknown>) {
+  return sql<boolean>`pg_input_is_valid(${contentTime}, 'timestamptz')`
+}
+
+export function contentTimeStatusSql(alias: string) {
+  const status = contentTimeRef(alias, 'content_time_status')
+  return sql`CASE WHEN ${status} = 'source_valid' AND NOT COALESCE(${contentTimeCastableSql(contentTimeRef(alias, 'content_time_utc'))}, false)
+    THEN 'source_invalid' ELSE ${status} END`
+}
+
+export function contentTimeTimestampSql(contentTime: RawBuilder<unknown>) {
+  // An independent WHERE predicate does not constrain PostgreSQL's evaluation order.
+  return sql`CASE WHEN ${contentTimeCastableSql(contentTime)} THEN ${contentTime}::timestamptz END`
+}
+
 export function contentTimeSupportedSql(
   alias: string,
   contractVersion: string | null,
@@ -36,11 +51,12 @@ export function contentTimeSupportedSql(
   const version = contentTimeRef(alias, 'content_time_validator_version')
   const contentTime = contentTimeRef(alias, 'content_time_utc')
   const indexedAt = contentTimeRef(alias, 'indexedAt')
+  const valid = sql<boolean>`${status} = 'source_valid' AND ${contentTimeCastableSql(contentTime)}`
   if (contractVersion === CONTENT_TIME_VALIDATOR_VERSION_V2) {
-    return sql<boolean>`${status} = 'source_valid' AND ${version} = ${CONTENT_TIME_VALIDATOR_VERSION_V2}`
+    return sql<boolean>`${valid} AND ${version} = ${CONTENT_TIME_VALIDATOR_VERSION_V2}`
   }
   if (contractVersion === CONTENT_TIME_VALIDATOR_VERSION_V3) {
-    const storedCompatible = sql<boolean>`${status} = 'source_valid' AND (
+    const storedCompatible = sql<boolean>`${valid} AND (
       ${version} = ${CONTENT_TIME_VALIDATOR_VERSION_V3}
       OR (${version} = ${CONTENT_TIME_VALIDATOR_VERSION_V2}
         AND ${contentTime} <= ${indexedAt})
@@ -73,6 +89,13 @@ export type ContentTimePolicy = {
 export const CONTENT_TIME_POLICY_V2: ContentTimePolicy = {
   maxFutureSkewMs: 5 * 60 * 1000,
   maxPastAgeMs: null,
+}
+
+const POSTGRES_ISO_MIN_MS = Date.parse('0001-01-01T00:00:00.000Z')
+const POSTGRES_ISO_MAX_MS = Date.parse('9999-12-31T23:59:59.999Z')
+
+export function isPostgresIsoTime(ms: number): boolean {
+  return ms >= POSTGRES_ISO_MIN_MS && ms <= POSTGRES_ISO_MAX_MS
 }
 
 export type ValidatedContentTime = {
@@ -120,8 +143,9 @@ export function validateContentTime(
   if (raw == null || raw === '') reason = 'missing'
   else {
     contentMs = Date.parse(raw)
-    if (!Number.isFinite(contentMs)) reason = 'unparseable'
-    else if (policy.maxPastAgeMs !== null && contentMs < receiptMs - policy.maxPastAgeMs) {
+    if (!isPostgresIsoTime(contentMs)) {
+      reason = 'unparseable'
+    } else if (policy.maxPastAgeMs !== null && contentMs < receiptMs - policy.maxPastAgeMs) {
       reason = 'past_bound'
     } else if (version === CONTENT_TIME_VALIDATOR_VERSION_V2) {
       if (contentMs > receiptMs + policy.maxFutureSkewMs) reason = 'future_skew'
