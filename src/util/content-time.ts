@@ -1,5 +1,5 @@
 import { Database } from '../db'
-import { sql } from 'kysely'
+import { RawBuilder, sql } from 'kysely'
 import { ContentTimeClampReason, ContentTimeStatus } from '../db/schema'
 
 export const CONTENT_TIME_VALIDATOR_VERSION_V1 = 'newsflows-content-time/v1'
@@ -28,14 +28,33 @@ function contentTimeRef(alias: string, column: string) {
   return sql.ref(`${alias}.${column}`)
 }
 
-// Validator-produced v3 provenance proves which raw values are parseable; the
-// reverse projection then reapplies v2's exact five-minute receipt-time bound.
+function contentTimeCastableSql(contentTime: RawBuilder<unknown>) {
+  return sql<boolean>`pg_input_is_valid(${contentTime}, 'timestamptz')`
+}
+
+export function contentTimeStatusSql(alias: string) {
+  const status = contentTimeRef(alias, 'content_time_status')
+  return sql`CASE WHEN ${status} = 'source_valid' AND NOT COALESCE(${contentTimeCastableSql(contentTimeRef(alias, 'content_time_utc'))}, false)
+    THEN 'source_invalid' ELSE ${status} END`
+}
+
+export function contentTimeTimestampSql(contentTime: RawBuilder<unknown>) {
+  // An independent WHERE predicate does not constrain PostgreSQL's evaluation order.
+  return sql`CASE WHEN ${contentTimeCastableSql(contentTime)} THEN ${contentTime}::timestamptz END`
+}
+
+// Valid ISO timestamps are ASCII. Escaping keeps arbitrary provenance bytes safe to inspect.
+function rawContentTimeSql(alias: string) {
+  return sql`encode(${contentTimeRef(alias, 'created_at_source_raw')}, 'escape')`
+}
+
+// The reverse projection reapplies v2's exact five-minute receipt-time bound.
 function v3ProjectableToV2Sql(alias: string) {
   const status = contentTimeRef(alias, 'content_time_status')
   const reason = contentTimeRef(alias, 'content_time_clamp_reason')
   const version = contentTimeRef(alias, 'content_time_validator_version')
   const raw = contentTimeRef(alias, 'created_at_source_raw')
-  const rawText = sql`convert_from(${raw}, 'UTF8')`
+  const rawText = rawContentTimeSql(alias)
   return sql<boolean>`${version} = ${CONTENT_TIME_VALIDATOR_VERSION_V3}
     AND ${raw} IS NOT NULL AND (
       (${status} = 'source_valid' AND (${reason} IS NULL OR ${reason} = 'future_skew_clamped')
@@ -46,12 +65,12 @@ function v3ProjectableToV2Sql(alias: string) {
 
 function v3ProjectedToV2ValidSql(alias: string) {
   const status = contentTimeRef(alias, 'content_time_status')
-  const rawText = sql`convert_from(${contentTimeRef(alias, 'created_at_source_raw')}, 'UTF8')`
+  const rawTime = contentTimeTimestampSql(rawContentTimeSql(alias))
   const indexedAt = contentTimeRef(alias, 'indexedAt')
   return sql<boolean>`CASE
     WHEN (${v3ProjectableToV2Sql(alias)}) AND ${status} = 'source_valid'
-      THEN (${rawText})::timestamptz <= (${indexedAt})::timestamptz
-        + ${CONTENT_TIME_POLICY_V2.maxFutureSkewMs} * interval '1 millisecond'
+      THEN COALESCE(${rawTime} <= ${contentTimeTimestampSql(indexedAt)}
+        + ${CONTENT_TIME_POLICY_V2.maxFutureSkewMs} * interval '1 millisecond', false)
     ELSE false
   END`
 }
@@ -89,20 +108,24 @@ export function contentTimeSupportedSql(
   const version = contentTimeRef(alias, 'content_time_validator_version')
   const contentTime = contentTimeRef(alias, 'content_time_utc')
   const indexedAt = contentTimeRef(alias, 'indexedAt')
+  const valid = sql<boolean>`${status} = 'source_valid' AND ${contentTimeCastableSql(contentTime)}`
   if (contractVersion === CONTENT_TIME_VALIDATOR_VERSION_V2) {
-    const storedV2 = sql<boolean>`${status} = 'source_valid' AND ${version} = ${CONTENT_TIME_VALIDATOR_VERSION_V2}`
+    const storedV2 = sql<boolean>`${valid} AND ${version} = ${CONTENT_TIME_VALIDATOR_VERSION_V2}`
     return projectVersionCompatibility
       ? sql<boolean>`(${storedV2}) OR (${v3ProjectedToV2ValidSql(alias)})`
       : storedV2
   }
   if (contractVersion === CONTENT_TIME_VALIDATOR_VERSION_V3) {
-    const storedCompatible = sql<boolean>`${status} = 'source_valid' AND (
+    const storedCompatible = sql<boolean>`${valid} AND (
       ${version} = ${CONTENT_TIME_VALIDATOR_VERSION_V3}
       OR (${version} = ${CONTENT_TIME_VALIDATOR_VERSION_V2}
         AND ${contentTime} <= ${indexedAt})
     )`
     return projectVersionCompatibility
-      ? sql<boolean>`(${storedCompatible}) OR (${isV2FutureSemanticDeltaSql(alias)})`
+      ? sql<boolean>`(${storedCompatible}) OR (
+          (${status} = 'source_invalid' OR ${valid})
+          AND ${contentTimeCastableSql(indexedAt)} AND (${isV2FutureSemanticDeltaSql(alias)})
+        )`
       : storedCompatible
   }
   return sql<boolean>`false`
@@ -110,10 +133,10 @@ export function contentTimeSupportedSql(
 
 export function effectiveContentTimeSql(alias: string, contractVersion: string | null, projectVersionCompatibility = false) {
   if (contractVersion === CONTENT_TIME_VALIDATOR_VERSION_V2 && projectVersionCompatibility) {
-    const rawText = sql`convert_from(${contentTimeRef(alias, 'created_at_source_raw')}, 'UTF8')`
+    const rawTime = contentTimeTimestampSql(rawContentTimeSql(alias))
     return sql`CASE
       WHEN ${v3ProjectedToV2ValidSql(alias)}
-        THEN to_char((${rawText})::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        THEN to_char(${rawTime} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
       ELSE ${contentTimeRef(alias, 'content_time_utc')}
     END`
   }
@@ -162,6 +185,13 @@ export const CONTENT_TIME_POLICY_V2: ContentTimePolicy = {
   maxPastAgeMs: null,
 }
 
+const POSTGRES_ISO_MIN_MS = Date.parse('0001-01-01T00:00:00.000Z')
+const POSTGRES_ISO_MAX_MS = Date.parse('9999-12-31T23:59:59.999Z')
+
+export function isPostgresIsoTime(ms: number): boolean {
+  return ms >= POSTGRES_ISO_MIN_MS && ms <= POSTGRES_ISO_MAX_MS
+}
+
 export type ValidatedContentTime = {
   created_at_source_raw: Buffer
   content_time_utc: string | null
@@ -207,8 +237,9 @@ export function validateContentTime(
   if (raw == null || raw === '') reason = 'missing'
   else {
     contentMs = Date.parse(raw)
-    if (!Number.isFinite(contentMs)) reason = 'unparseable'
-    else if (policy.maxPastAgeMs !== null && contentMs < receiptMs - policy.maxPastAgeMs) {
+    if (!isPostgresIsoTime(contentMs)) {
+      reason = 'unparseable'
+    } else if (policy.maxPastAgeMs !== null && contentMs < receiptMs - policy.maxPastAgeMs) {
       reason = 'past_bound'
     } else if (version === CONTENT_TIME_VALIDATOR_VERSION_V2) {
       if (contentMs > receiptMs + policy.maxFutureSkewMs) reason = 'future_skew'

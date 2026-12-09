@@ -87,6 +87,9 @@ async function main() {
     const v2EventQuery = queries.find((text) => text.includes('p0.* FROM post p0'))
     check(v2EventQuery !== undefined && v2EventQuery.includes('OFFSET 0'), 'v2 publisher comment query must narrow by publisher before contract filtering')
 
+    response = await fetch(base + query.replace('2026-08-01T00:00:00Z', '0000-01-01T00:00:00Z'), { headers })
+    check(response.status === 400, 'content-time bounds outside the PostgreSQL ISO range must be rejected before the event query')
+
     const { invalidateActiveContentTimeContractCache } = await import('../src/util/content-time')
     invalidateActiveContentTimeContractCache()
     scenario.contract = 'newsflows-content-time/v3'
@@ -139,11 +142,16 @@ async function main() {
     check(queries.some((text) => text.includes("content_time_status = 'source_valid'") && text.includes('content_time_utc')), 'event SQL must enforce valid content time')
     const v3EventQuery = queries.slice(v3QueryStart).find((text) => text.includes('p0.* FROM post p0'))
     check(v3EventQuery !== undefined && v3EventQuery.includes('OFFSET 0'), 'v3 publisher comment query must narrow by publisher before contract filtering')
+    for (const eventQuery of [v2EventQuery, v3EventQuery]) {
+      check(eventQuery.includes(`CASE WHEN pg_input_is_valid("p"."content_time_utc", 'timestamptz') THEN "p"."content_time_utc"::timestamptz END`), 'post timestamp cast must be guarded')
+      check(eventQuery.includes('CASE WHEN pg_input_is_valid(CASE'), 'the computed engagement timestamp cast must be guarded')
+    }
     const validityQuery = queries.find((text) => text.includes('FROM candidates'))
     check(validityQuery !== undefined && validityQuery.includes('e."indexedAt"') && validityQuery.includes('p."indexedAt"'), 'validity denominator must use bounded receipt time')
     check(!validityQuery.includes('e."indexedAt")::timestamptz >=') && !validityQuery.includes('p."indexedAt")::timestamptz >='), 'validity receipt-time bounds must not cast indexed columns')
     check(validityQuery.includes('v3_to_v2_source_valid') && validityQuery.includes('v3_to_v2_source_invalid'), 'v2 validity SQL must report both projection outcomes')
     check(validityQuery.includes('created_at_source_raw') && validityQuery.includes("interval '1 millisecond'"), 'v2 projection must recompute the policy-bound future-skew limit from stored raw provenance and receipt time')
+    check(validityQuery.includes("THEN 'source_invalid'"), 'malformed stored timestamps must count as invalid without dropping rows from the receipt-time cohort')
     const receiptQuery = queries.find((text) => text.includes('e."createdAt" AS created_at'))
     check(receiptQuery !== undefined && receiptQuery.includes('p."createdAt" AS created_at'), 'transitional export must query receipt time')
     check(!receiptQuery.includes('"createdAt")::timestamptz'), 'receipt-time bounds must not cast indexed columns')
