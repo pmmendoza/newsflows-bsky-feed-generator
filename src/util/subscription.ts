@@ -13,6 +13,14 @@ import {
 } from '../lexicon/types/com/atproto/sync/subscribeRepos'
 import { Database } from '../db'
 
+export class MalformedFrameError extends Error {
+  constructor(public readonly seq: number | undefined, public readonly reason: unknown) {
+    super(`malformed CAR payload${seq !== undefined ? ` in repo event seq=${seq}` : ''}: ` +
+      (reason instanceof Error ? reason.message : String(reason)))
+    this.name = 'MalformedFrameError'
+  }
+}
+
 export abstract class FirehoseSubscriptionBase {
   public sub: Subscription<RepoEvent>
   private hasLoggedStartCursor = false
@@ -23,6 +31,7 @@ export abstract class FirehoseSubscriptionBase {
   private lastProgressMs = Date.now()
   private runGeneration = 0
   private stopped = false
+  private malformedFrames = 0
   private idleTimeoutMs: number
 
   constructor(
@@ -88,7 +97,27 @@ export abstract class FirehoseSubscriptionBase {
       for await (const evt of this.sub) {
         if (generation !== this.runGeneration || this.stopped) break
         this.lastProgressMs = Date.now()
-        await this.handleEvent(evt)
+        try {
+          await this.handleEvent(evt)
+        } catch (err) {
+          // A database or application error must reconnect without advancing the cursor.
+          if (!(err instanceof MalformedFrameError)) throw err
+          this.malformedFrames += 1
+          const seq = isCommit(evt) ? evt.seq : undefined
+          console.error(`[${this.service}] skipped malformed frame` +
+            (seq !== undefined ? ` seq=${seq}` : '') +
+            ` (${this.malformedFrames} skipped since start): ${err.message}`)
+          // Persist immediately so a restart before the next checkpoint can resume.
+          if (seq !== undefined) {
+            try {
+              await this.updateCursor(seq)
+            } catch (cursorErr) {
+              console.error(`[${this.service}] could not persist cursor past malformed frame seq=${seq}`, cursorErr)
+            }
+          }
+          this.lastProgressMs = Date.now()
+          continue
+        }
         this.lastProgressMs = Date.now()
         // update stored cursor every 20 events or so
         if (isCommit(evt) && evt.seq % 20 === 0) {
@@ -185,7 +214,12 @@ export abstract class FirehoseSubscriptionBase {
 }
 
 export const getOpsByType = async (evt: Commit): Promise<OperationsByType> => {
-  const car = await readCar(evt.blocks)
+  let car: Awaited<ReturnType<typeof readCar>>
+  try {
+    car = await readCar(evt.blocks)
+  } catch (err) {
+    throw new MalformedFrameError(evt.seq, err)
+  }
   const opsByType: OperationsByType = {
     posts: { creates: [], deletes: [] },
     reposts: { creates: [], deletes: [] },
@@ -203,7 +237,14 @@ export const getOpsByType = async (evt: Commit): Promise<OperationsByType> => {
       if (!op.cid) continue
       const recordBytes = car.blocks.get(op.cid)
       if (!recordBytes) continue
-      const record = cborToLexRecord(recordBytes)
+      // Other operations in this commit are independent of this record.
+      let record: ReturnType<typeof cborToLexRecord>
+      try {
+        record = cborToLexRecord(recordBytes)
+      } catch (err) {
+        console.error(`[repo] skipping undecodable record ${uri} in seq=${evt.seq}:`, err instanceof Error ? err.message : String(err))
+        continue
+      }
       const create = { uri, cid: op.cid.toString(), author: evt.repo }
       if (collection === ids.AppBskyFeedPost && isPost(record)) {
         opsByType.posts.creates.push({ record, ...create })
