@@ -1395,7 +1395,7 @@ migrations['015_publisher_embedding_queue'] = {
         RETURN QUERY
         SELECT q.uri, q.revision,
           (extract(epoch FROM p."indexedAt"::timestamp) * 1000000000)::bigint,
-          p.text, p.link_title, p.link_description, p.link_uri
+          p.text, p.link_title::text, p.link_description::text, p.link_uri::text
         FROM feedgen_ops.embedding_queue q JOIN public.post p ON p.uri = q.uri
         WHERE q.owner = claim_owner;
       END;
