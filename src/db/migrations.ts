@@ -1316,27 +1316,50 @@ migrations['015_publisher_embedding_queue'] = {
       SET LOCAL lock_timeout = '5s';
 
       CREATE TABLE feedgen_ops.embedding_queue_publisher (
-        author varchar PRIMARY KEY
+        author varchar PRIMARY KEY,
+        capture_until timestamptz
       );
       CREATE SEQUENCE feedgen_ops.embedding_queue_revision;
       CREATE TABLE feedgen_ops.embedding_queue (
         uri varchar PRIMARY KEY REFERENCES public.post(uri) ON DELETE CASCADE,
         revision bigint NOT NULL,
         owner uuid,
-        ready_at timestamptz NOT NULL DEFAULT clock_timestamp()
+        created_at_ns bigint,
+        ready_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+        CHECK ((created_at_ns IS NOT NULL) = isfinite(ready_at))
       );
       CREATE INDEX embedding_queue_ready_idx
         ON feedgen_ops.embedding_queue (ready_at, revision);
       CREATE INDEX embedding_queue_owner_idx
         ON feedgen_ops.embedding_queue (owner) WHERE owner IS NOT NULL;
 
+      CREATE FUNCTION feedgen_ops.embedding_receipt_ns(receipt varchar)
+      RETURNS bigint LANGUAGE plpgsql SET search_path = pg_catalog
+      AS $function$
+      DECLARE
+        nanos numeric;
+      BEGIN
+        IF pg_input_is_valid(receipt, 'timestamp') THEN
+          nanos := extract(epoch FROM receipt::timestamp) * 1000000000;
+          IF nanos BETWEEN -9223372036854775808 AND 9223372036854775807 THEN
+            RETURN nanos::bigint;
+          END IF;
+        END IF;
+        RETURN NULL;
+      END;
+      $function$;
+
       CREATE FUNCTION feedgen_ops.enqueue_publisher_embedding()
       RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
       SET search_path = pg_catalog
       AS $function$
+      DECLARE
+        receipt_ns bigint;
       BEGIN
         IF NOT EXISTS (
-          SELECT 1 FROM feedgen_ops.embedding_queue_publisher WHERE author = NEW.author
+          SELECT 1 FROM feedgen_ops.embedding_queue_publisher
+          WHERE author = NEW.author
+            AND (capture_until IS NULL OR capture_until > statement_timestamp())
         ) THEN
           IF TG_OP = 'UPDATE' AND NEW.author IS DISTINCT FROM OLD.author THEN
             DELETE FROM feedgen_ops.embedding_queue WHERE uri = NEW.uri;
@@ -1352,14 +1375,22 @@ migrations['015_publisher_embedding_queue'] = {
           RETURN NULL;
         END IF;
 
-        INSERT INTO feedgen_ops.embedding_queue (uri, revision)
-        VALUES (NEW.uri, nextval('feedgen_ops.embedding_queue_revision'))
+        receipt_ns := feedgen_ops.embedding_receipt_ns(NEW."indexedAt");
+
+        -- Preserve malformed legacy/direct writes for inspection without wedging a lease batch.
+        INSERT INTO feedgen_ops.embedding_queue (uri, revision, created_at_ns, ready_at)
+        VALUES (
+          NEW.uri, nextval('feedgen_ops.embedding_queue_revision'), receipt_ns,
+          CASE WHEN receipt_ns IS NOT NULL THEN clock_timestamp() ELSE 'infinity'::timestamptz END
+        )
         ON CONFLICT (uri) DO UPDATE SET
-          revision = EXCLUDED.revision, owner = NULL, ready_at = EXCLUDED.ready_at;
+          revision = EXCLUDED.revision, owner = NULL,
+          created_at_ns = EXCLUDED.created_at_ns, ready_at = EXCLUDED.ready_at;
         RETURN NULL;
       END;
       $function$;
 
+      REVOKE ALL ON FUNCTION feedgen_ops.embedding_receipt_ns(varchar) FROM PUBLIC;
       REVOKE ALL ON FUNCTION feedgen_ops.enqueue_publisher_embedding() FROM PUBLIC;
       CREATE TRIGGER enqueue_publisher_embedding
         AFTER INSERT OR UPDATE OF author, "indexedAt", text, link_uri, link_title, link_description,
@@ -1375,6 +1406,8 @@ migrations['015_publisher_embedding_queue'] = {
       )
       LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog
       AS $function$
+      DECLARE
+        claimed_uris varchar[];
       BEGIN
         WITH candidates AS (
           SELECT q.uri
@@ -1383,21 +1416,24 @@ migrations['015_publisher_embedding_queue'] = {
           JOIN feedgen_ops.embedding_queue_publisher scope ON scope.author = p.author
           WHERE q.ready_at <= statement_timestamp() AND claim_owner IS NOT NULL
             AND p.author = ANY(publisher_dids)
+            AND (scope.capture_until IS NULL OR scope.capture_until > statement_timestamp())
           ORDER BY q.ready_at, q.revision
           LIMIT LEAST(GREATEST(max_rows, 0), 400)
           FOR UPDATE OF q SKIP LOCKED
+        ), claimed AS (
+          UPDATE feedgen_ops.embedding_queue q
+          SET owner = claim_owner, ready_at = statement_timestamp() + interval '10 minutes'
+          FROM candidates c WHERE q.uri = c.uri
+          RETURNING q.uri
         )
-        UPDATE feedgen_ops.embedding_queue q
-        SET owner = claim_owner, ready_at = statement_timestamp() + interval '10 minutes'
-        FROM candidates c WHERE q.uri = c.uri;
+        SELECT array_agg(claimed.uri) INTO claimed_uris FROM claimed;
 
         -- Read the locked revisions and post payload in a fresh statement snapshot.
         RETURN QUERY
-        SELECT q.uri, q.revision,
-          (extract(epoch FROM p."indexedAt"::timestamp) * 1000000000)::bigint,
+        SELECT q.uri, q.revision, q.created_at_ns,
           p.text, p.link_title::text, p.link_description::text, p.link_uri::text
         FROM feedgen_ops.embedding_queue q JOIN public.post p ON p.uri = q.uri
-        WHERE q.owner = claim_owner;
+        WHERE q.owner = claim_owner AND q.uri = ANY(claimed_uris);
       END;
       $function$;
 
@@ -1423,6 +1459,7 @@ migrations['015_publisher_embedding_queue'] = {
       DROP FUNCTION feedgen_ops.claim_publisher_embeddings(uuid, integer, varchar[]);
       DROP TRIGGER enqueue_publisher_embedding ON public.post;
       DROP FUNCTION feedgen_ops.enqueue_publisher_embedding();
+      DROP FUNCTION feedgen_ops.embedding_receipt_ns(varchar);
       DROP TABLE feedgen_ops.embedding_queue;
       DROP SEQUENCE feedgen_ops.embedding_queue_revision;
       DROP TABLE feedgen_ops.embedding_queue_publisher;

@@ -298,10 +298,62 @@ async function main() {
       assert.equal(job.link_title, 'Legacy title 2')
       assert.equal(job.link_description, 'Legacy description 2')
       assert.equal(job.link_uri, 'https://example.com/2')
+      const emptyClaim = await sql`
+        SELECT uri FROM feedgen_ops.claim_publisher_embeddings(
+          ${claimOwner}::uuid, 0, ARRAY['did:other']::varchar[]
+        )
+      `.execute(db)
+      assert.equal(emptyClaim.rows.length, 0)
       const acked = await sql<{ count: string }>`
         SELECT feedgen_ops.ack_publisher_embeddings(${claimOwner}::uuid, ARRAY[${job.revision}]::bigint[]) AS count
       `.execute(db)
       assert.equal(acked.rows[0].count, '1')
+      await sql`
+        UPDATE public.post SET "indexedAt" = 'bad-receipt' WHERE uri = 'at://legacy-3'
+      `.execute(db)
+      const quarantined = await sql<{ quarantined: boolean }>`
+        SELECT NOT isfinite(ready_at) AS quarantined
+        FROM feedgen_ops.embedding_queue
+        WHERE uri = 'at://legacy-3'
+      `.execute(db)
+      assert.equal(quarantined.rows[0]?.quarantined, true)
+      const invalidClaim = await sql`
+        SELECT uri FROM feedgen_ops.claim_publisher_embeddings(
+          ${claimOwner}::uuid, 1, ARRAY['did:legacy']::varchar[]
+        )
+      `.execute(db)
+      assert.equal(invalidClaim.rows.length, 0)
+      await db.transaction().execute(async (trx) => {
+        await sql`SET LOCAL DateStyle = 'ISO, MDY'`.execute(trx)
+        await sql`
+          UPDATE public.post SET "indexedAt" = '02/13/2026' WHERE uri = 'at://legacy-3'
+        `.execute(trx)
+      })
+      const resumedClaim = await db.transaction().execute(async (trx) => {
+        await sql`SET LOCAL DateStyle = 'ISO, DMY'`.execute(trx)
+        return sql<{ revision: string; created_at_ns: string }>`
+          SELECT revision, created_at_ns FROM feedgen_ops.claim_publisher_embeddings(
+            ${claimOwner}::uuid, 1, ARRAY['did:legacy']::varchar[]
+          )
+        `.execute(trx)
+      })
+      assert.equal(resumedClaim.rows.length, 1)
+      assert.equal(
+        BigInt(resumedClaim.rows[0].created_at_ns),
+        BigInt(Date.parse('2026-02-13T00:00:00Z')) * BigInt(1_000_000),
+      )
+      await sql`
+        SELECT feedgen_ops.ack_publisher_embeddings(
+          ${claimOwner}::uuid, ARRAY[${resumedClaim.rows[0].revision}]::bigint[]
+        )
+      `.execute(db)
+      await sql`
+        UPDATE feedgen_ops.embedding_queue_publisher
+        SET capture_until = statement_timestamp() - interval '1 second'
+      `.execute(db)
+      await sql`UPDATE public.post SET text = 'after expiration' WHERE uri = 'at://legacy-2'`.execute(db)
+      const expiredCapture = await sql`SELECT uri FROM feedgen_ops.embedding_queue`.execute(db)
+      assert.equal(expiredCapture.rows.length, 0)
       await db.transaction().execute((trx) => down(trx))
     }
 
