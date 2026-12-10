@@ -1467,6 +1467,52 @@ migrations['015_publisher_embedding_queue'] = {
   },
 }
 
+migrations['016_requeue_publisher_embeddings'] = {
+  async up(db: Kysely<unknown>) {
+    await sql.raw(`
+      CREATE FUNCTION feedgen_ops.requeue_publisher_embeddings(post_uris varchar[])
+      RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog
+      AS $function$
+      DECLARE
+        queued bigint;
+      BEGIN
+        IF cardinality(post_uris) > 100 THEN
+          RAISE EXCEPTION 'Embedding reconciliation accepts at most 100 URIs'
+            USING ERRCODE = '22023';
+        END IF;
+
+        -- Take source row locks before writing queue rows, like the producer
+        -- trigger. A concurrent edit can then replace the queued revision.
+        WITH candidates AS MATERIALIZED (
+          SELECT p.uri, feedgen_ops.embedding_receipt_ns(p."indexedAt") AS receipt_ns
+          FROM public.post p
+          JOIN feedgen_ops.embedding_queue_publisher scope ON scope.author = p.author
+          WHERE p.uri = ANY(post_uris)
+            AND (scope.capture_until IS NULL OR scope.capture_until > statement_timestamp())
+            AND NOT EXISTS (SELECT 1 FROM feedgen_ops.embedding_queue pending WHERE pending.uri = p.uri)
+          ORDER BY p.uri
+          FOR SHARE OF p, scope SKIP LOCKED
+        ), inserted AS (
+          INSERT INTO feedgen_ops.embedding_queue (uri, revision, created_at_ns)
+          SELECT uri, nextval('feedgen_ops.embedding_queue_revision'), receipt_ns
+          FROM candidates WHERE receipt_ns IS NOT NULL
+          ON CONFLICT (uri) DO NOTHING
+          RETURNING uri
+        )
+        SELECT count(*) INTO queued FROM inserted;
+        RETURN queued;
+      END;
+      $function$;
+
+      REVOKE ALL ON FUNCTION feedgen_ops.requeue_publisher_embeddings(varchar[]) FROM PUBLIC;
+    `).execute(db)
+  },
+
+  async down(db: Kysely<unknown>) {
+    await sql`DROP FUNCTION feedgen_ops.requeue_publisher_embeddings(varchar[])`.execute(db)
+  },
+}
+
 export async function validateContentTimeConstraints(db: Kysely<unknown>) {
   // Validation scans existing rows without holding the stronger ADD-CONSTRAINT
   // lock. Keep bounded timeouts so a busy production table fails safely and can
