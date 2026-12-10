@@ -1264,6 +1264,255 @@ migrations['013_future_skew_clamped'] = {
   },
 }
 
+migrations['014_engagement_retention'] = {
+  async up(db: Kysely<unknown>) {
+    await sql`
+      SET LOCAL lock_timeout = '5s';
+      SET LOCAL statement_timeout = '30s';
+
+      CREATE TABLE feedgen_ops.engagement_post_type_aggregate (
+        target_uri text NOT NULL,
+        aggregate_kind text NOT NULL,
+        event_count bigint NOT NULL CHECK (event_count >= 0),
+        compacted_through timestamptz NOT NULL,
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (target_uri, aggregate_kind),
+        CONSTRAINT engagement_post_type_aggregate_kind_check
+          CHECK (aggregate_kind IN ('repost', 'like', 'quote', 'comment'))
+      );
+      COMMENT ON TABLE feedgen_ops.engagement_post_type_aggregate IS
+        'Identity-free counts for compacted public reactions and root-thread comments/replies';
+
+      CREATE TABLE feedgen_ops.engagement_retention_queue (
+        source_kind text NOT NULL,
+        event_uri text NOT NULL,
+        target_uri text NOT NULL,
+        aggregate_kind text NOT NULL,
+        event_time timestamptz NOT NULL,
+        queued_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (source_kind, event_uri),
+        CONSTRAINT engagement_retention_queue_source_check
+          CHECK (source_kind IN ('engagement', 'comment')),
+        CONSTRAINT engagement_retention_queue_kind_check
+          CHECK (aggregate_kind IN ('repost', 'like', 'quote', 'comment')),
+        CONSTRAINT engagement_retention_queue_source_kind_check
+          CHECK ((source_kind = 'comment') = (aggregate_kind = 'comment'))
+      );
+      CREATE INDEX engagement_retention_queue_event_time_idx
+        ON feedgen_ops.engagement_retention_queue (event_time, event_uri);
+    `.execute(db)
+  },
+  async down(db: Kysely<unknown>) {
+    await sql`
+      DROP TABLE feedgen_ops.engagement_retention_queue;
+      DROP TABLE feedgen_ops.engagement_post_type_aggregate;
+    `.execute(db)
+  },
+}
+
+migrations['015_publisher_embedding_queue'] = {
+  async up(db: Kysely<unknown>) {
+    await sql`
+      SET LOCAL lock_timeout = '5s';
+
+      CREATE TABLE feedgen_ops.embedding_queue_publisher (
+        author varchar PRIMARY KEY,
+        capture_until timestamptz
+      );
+      CREATE SEQUENCE feedgen_ops.embedding_queue_revision;
+      CREATE TABLE feedgen_ops.embedding_queue (
+        uri varchar PRIMARY KEY REFERENCES public.post(uri) ON DELETE CASCADE,
+        revision bigint NOT NULL,
+        owner uuid,
+        created_at_ns bigint,
+        ready_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+        CHECK ((created_at_ns IS NOT NULL) = isfinite(ready_at))
+      );
+      CREATE INDEX embedding_queue_ready_idx
+        ON feedgen_ops.embedding_queue (ready_at, revision);
+      CREATE INDEX embedding_queue_owner_idx
+        ON feedgen_ops.embedding_queue (owner) WHERE owner IS NOT NULL;
+
+      CREATE FUNCTION feedgen_ops.embedding_receipt_ns(receipt varchar)
+      RETURNS bigint LANGUAGE plpgsql SET search_path = pg_catalog
+      AS $function$
+      DECLARE
+        nanos numeric;
+      BEGIN
+        IF pg_input_is_valid(receipt, 'timestamp') THEN
+          nanos := extract(epoch FROM receipt::timestamp) * 1000000000;
+          IF nanos BETWEEN -9223372036854775808 AND 9223372036854775807 THEN
+            RETURN nanos::bigint;
+          END IF;
+        END IF;
+        RETURN NULL;
+      END;
+      $function$;
+
+      CREATE FUNCTION feedgen_ops.enqueue_publisher_embedding()
+      RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+      SET search_path = pg_catalog
+      AS $function$
+      DECLARE
+        receipt_ns bigint;
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM feedgen_ops.embedding_queue_publisher
+          WHERE author = NEW.author
+            AND (capture_until IS NULL OR capture_until > statement_timestamp())
+        ) THEN
+          IF TG_OP = 'UPDATE' AND NEW.author IS DISTINCT FROM OLD.author THEN
+            DELETE FROM feedgen_ops.embedding_queue WHERE uri = NEW.uri;
+          END IF;
+          RETURN NULL;
+        END IF;
+
+        IF TG_OP = 'UPDATE' AND
+          ROW(NEW.author, NEW."indexedAt", NEW.text, NEW.link_uri, NEW.link_title, NEW.link_description)
+          IS NOT DISTINCT FROM
+          ROW(OLD.author, OLD."indexedAt", OLD.text, OLD.link_uri, OLD.link_title, OLD.link_description)
+        THEN
+          RETURN NULL;
+        END IF;
+
+        receipt_ns := feedgen_ops.embedding_receipt_ns(NEW."indexedAt");
+
+        -- Preserve malformed legacy/direct writes for inspection without wedging a lease batch.
+        INSERT INTO feedgen_ops.embedding_queue (uri, revision, created_at_ns, ready_at)
+        VALUES (
+          NEW.uri, nextval('feedgen_ops.embedding_queue_revision'), receipt_ns,
+          CASE WHEN receipt_ns IS NOT NULL THEN clock_timestamp() ELSE 'infinity'::timestamptz END
+        )
+        ON CONFLICT (uri) DO UPDATE SET
+          revision = EXCLUDED.revision, owner = NULL,
+          created_at_ns = EXCLUDED.created_at_ns, ready_at = EXCLUDED.ready_at;
+        RETURN NULL;
+      END;
+      $function$;
+
+      REVOKE ALL ON FUNCTION feedgen_ops.embedding_receipt_ns(varchar) FROM PUBLIC;
+      REVOKE ALL ON FUNCTION feedgen_ops.enqueue_publisher_embedding() FROM PUBLIC;
+      CREATE TRIGGER enqueue_publisher_embedding
+        AFTER INSERT OR UPDATE OF author, "indexedAt", text, link_uri, link_title, link_description,
+          "linkUrl", "linkTitle", "linkDescription"
+        ON public.post FOR EACH ROW EXECUTE FUNCTION feedgen_ops.enqueue_publisher_embedding();
+
+      CREATE FUNCTION feedgen_ops.claim_publisher_embeddings(
+        claim_owner uuid, max_rows integer, publisher_dids varchar[]
+      )
+      RETURNS TABLE (
+        uri varchar, revision bigint, created_at_ns bigint, text text,
+        link_title text, link_description text, link_uri text
+      )
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog
+      AS $function$
+      DECLARE
+        claimed_uris varchar[];
+      BEGIN
+        WITH candidates AS (
+          SELECT q.uri
+          FROM feedgen_ops.embedding_queue q
+          JOIN public.post p ON p.uri = q.uri
+          JOIN feedgen_ops.embedding_queue_publisher scope ON scope.author = p.author
+          WHERE q.ready_at <= statement_timestamp() AND claim_owner IS NOT NULL
+            AND p.author = ANY(publisher_dids)
+            AND (scope.capture_until IS NULL OR scope.capture_until > statement_timestamp())
+          ORDER BY q.ready_at, q.revision
+          LIMIT LEAST(GREATEST(max_rows, 0), 400)
+          FOR UPDATE OF q SKIP LOCKED
+        ), claimed AS (
+          UPDATE feedgen_ops.embedding_queue q
+          SET owner = claim_owner, ready_at = statement_timestamp() + interval '10 minutes'
+          FROM candidates c WHERE q.uri = c.uri
+          RETURNING q.uri
+        )
+        SELECT array_agg(claimed.uri) INTO claimed_uris FROM claimed;
+
+        -- Read the locked revisions and post payload in a fresh statement snapshot.
+        RETURN QUERY
+        SELECT q.uri, q.revision, q.created_at_ns,
+          p.text, p.link_title::text, p.link_description::text, p.link_uri::text
+        FROM feedgen_ops.embedding_queue q JOIN public.post p ON p.uri = q.uri
+        WHERE q.owner = claim_owner AND q.uri = ANY(claimed_uris);
+      END;
+      $function$;
+
+      CREATE FUNCTION feedgen_ops.ack_publisher_embeddings(
+        claim_owner uuid, revisions bigint[]
+      ) RETURNS bigint
+      LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog
+      AS $function$
+        WITH acked AS (
+          DELETE FROM feedgen_ops.embedding_queue q
+          WHERE q.owner = claim_owner AND q.revision = ANY(revisions)
+          RETURNING q.uri
+        ) SELECT count(*) FROM acked
+      $function$;
+      REVOKE ALL ON FUNCTION feedgen_ops.claim_publisher_embeddings(uuid, integer, varchar[]) FROM PUBLIC;
+      REVOKE ALL ON FUNCTION feedgen_ops.ack_publisher_embeddings(uuid, bigint[]) FROM PUBLIC;
+    `.execute(db)
+  },
+  async down(db: Kysely<unknown>) {
+    await sql`
+      SET LOCAL lock_timeout = '5s';
+      DROP FUNCTION feedgen_ops.ack_publisher_embeddings(uuid, bigint[]);
+      DROP FUNCTION feedgen_ops.claim_publisher_embeddings(uuid, integer, varchar[]);
+      DROP TRIGGER enqueue_publisher_embedding ON public.post;
+      DROP FUNCTION feedgen_ops.enqueue_publisher_embedding();
+      DROP FUNCTION feedgen_ops.embedding_receipt_ns(varchar);
+      DROP TABLE feedgen_ops.embedding_queue;
+      DROP SEQUENCE feedgen_ops.embedding_queue_revision;
+      DROP TABLE feedgen_ops.embedding_queue_publisher;
+    `.execute(db)
+  },
+}
+
+migrations['016_requeue_publisher_embeddings'] = {
+  async up(db: Kysely<unknown>) {
+    await sql.raw(`
+      CREATE FUNCTION feedgen_ops.requeue_publisher_embeddings(post_uris varchar[])
+      RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog
+      AS $function$
+      DECLARE
+        queued bigint;
+      BEGIN
+        IF cardinality(post_uris) > 100 THEN
+          RAISE EXCEPTION 'Embedding reconciliation accepts at most 100 URIs'
+            USING ERRCODE = '22023';
+        END IF;
+
+        -- Take source row locks before writing queue rows, like the producer
+        -- trigger. A concurrent edit can then replace the queued revision.
+        WITH candidates AS MATERIALIZED (
+          SELECT p.uri, feedgen_ops.embedding_receipt_ns(p."indexedAt") AS receipt_ns
+          FROM public.post p
+          JOIN feedgen_ops.embedding_queue_publisher scope ON scope.author = p.author
+          WHERE p.uri = ANY(post_uris)
+            AND (scope.capture_until IS NULL OR scope.capture_until > statement_timestamp())
+            AND NOT EXISTS (SELECT 1 FROM feedgen_ops.embedding_queue pending WHERE pending.uri = p.uri)
+          ORDER BY p.uri
+          FOR SHARE OF p, scope SKIP LOCKED
+        ), inserted AS (
+          INSERT INTO feedgen_ops.embedding_queue (uri, revision, created_at_ns)
+          SELECT uri, nextval('feedgen_ops.embedding_queue_revision'), receipt_ns
+          FROM candidates WHERE receipt_ns IS NOT NULL
+          ON CONFLICT (uri) DO NOTHING
+          RETURNING uri
+        )
+        SELECT count(*) INTO queued FROM inserted;
+        RETURN queued;
+      END;
+      $function$;
+
+      REVOKE ALL ON FUNCTION feedgen_ops.requeue_publisher_embeddings(varchar[]) FROM PUBLIC;
+    `).execute(db)
+  },
+
+  async down(db: Kysely<unknown>) {
+    await sql`DROP FUNCTION feedgen_ops.requeue_publisher_embeddings(varchar[])`.execute(db)
+  },
+}
+
 export async function validateContentTimeConstraints(db: Kysely<unknown>) {
   // Validation scans existing rows without holding the stronger ADD-CONSTRAINT
   // lock. Keep bounded timeouts so a busy production table fails safely and can
