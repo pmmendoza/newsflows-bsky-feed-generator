@@ -272,12 +272,17 @@ async function main() {
     // The claim function must return text from the canonical varchar columns.
     // Use real migrated columns so a text-only queue fixture cannot mask a mismatch.
     const queueMigration = migrations['015_publisher_embedding_queue']
+    const recoveryMigration = migrations['016_requeue_publisher_embeddings']
     const down = queueMigration.down
+    const downRecovery = recoveryMigration.down
     assert(down)
+    assert(downRecovery)
     await sql`CREATE SCHEMA IF NOT EXISTS feedgen_ops`.execute(db)
     const claimOwner = '00000000-0000-4000-8000-000000000001'
     for (let pass = 0; pass < 2; pass += 1) {
       await db.transaction().execute((trx) => queueMigration.up(trx))
+      await db.transaction().execute((trx) => recoveryMigration.up(trx))
+      await sql`UPDATE public.post SET author = 'did:other' WHERE uri = 'at://legacy-4'`.execute(db)
       await sql`INSERT INTO feedgen_ops.embedding_queue_publisher VALUES ('did:legacy')`.execute(db)
       await sql`
         UPDATE public.post
@@ -308,6 +313,33 @@ async function main() {
         SELECT feedgen_ops.ack_publisher_embeddings(${claimOwner}::uuid, ARRAY[${job.revision}]::bigint[]) AS count
       `.execute(db)
       assert.equal(acked.rows[0].count, '1')
+
+      const requeue = () => sql<{ count: string }>`
+        SELECT feedgen_ops.requeue_publisher_embeddings(
+          ARRAY['at://legacy-2', 'at://legacy-2', 'at://legacy-4']::varchar[]
+        ) AS count
+      `.execute(db)
+      assert.equal((await requeue()).rows[0].count, '1')
+      const reclaimed = await sql<{ revision: string }>`
+        SELECT revision
+        FROM feedgen_ops.claim_publisher_embeddings(${claimOwner}::uuid, 1, ARRAY['did:legacy']::varchar[])
+      `.execute(db)
+      assert.equal(reclaimed.rows.length, 1)
+      assert(BigInt(reclaimed.rows[0].revision) > BigInt(job.revision))
+      assert.equal((await requeue()).rows[0].count, '0')
+      const retained = await sql<{ owner: string; revision: string }>`
+        SELECT owner, revision FROM feedgen_ops.embedding_queue WHERE uri = 'at://legacy-2'
+      `.execute(db)
+      assert.deepEqual(retained.rows, [{ owner: claimOwner, revision: reclaimed.rows[0].revision }])
+      await sql`
+        SELECT feedgen_ops.ack_publisher_embeddings(
+          ${claimOwner}::uuid, ARRAY[${reclaimed.rows[0].revision}]::bigint[]
+        )
+      `.execute(db)
+      await assert.rejects(sql`
+        SELECT feedgen_ops.requeue_publisher_embeddings(array_fill('at://legacy-2'::varchar, ARRAY[101]))
+      `.execute(db), /at most 100 URIs/)
+
       await sql`
         UPDATE public.post SET "indexedAt" = 'bad-receipt' WHERE uri = 'at://legacy-3'
       `.execute(db)
@@ -354,6 +386,8 @@ async function main() {
       await sql`UPDATE public.post SET text = 'after expiration' WHERE uri = 'at://legacy-2'`.execute(db)
       const expiredCapture = await sql`SELECT uri FROM feedgen_ops.embedding_queue`.execute(db)
       assert.equal(expiredCapture.rows.length, 0)
+      assert.equal((await requeue()).rows[0].count, '0')
+      await db.transaction().execute((trx) => downRecovery(trx))
       await db.transaction().execute((trx) => down(trx))
     }
 
