@@ -25,8 +25,11 @@ import { getRankerPriorityServingStatus } from '../algos/ranker-priority-helper'
 import { assessEngagementScienceEligibility } from '../util/engagement-time-contract'
 import {
   CONTENT_TIME_VALIDATOR_VERSION,
+  contentTimeStatusSql,
   contentTimeSupportedSql,
+  contentTimeTimestampSql,
   effectiveContentTimeSql,
+  isPostgresIsoTime,
   isSupportedContentTimeVersion,
   resolveActiveContentTimeContract,
   semanticIncompatibleContentTimeSql,
@@ -1175,6 +1178,9 @@ export default function registerMonitorEndpoints(server: Server, ctx: AppContext
 
       since = req.query?.since ? parseIsoOrThrow(req.query.since, 'since') : defaultSince
       until = req.query?.until ? parseIsoOrThrow(req.query.until, 'until') : defaultUntil
+      if (contentTime && (!isPostgresIsoTime(Date.parse(since)) || !isPostgresIsoTime(Date.parse(until)))) {
+        throw new Error('since and until must use years 0001 through 9999 for content time')
+      }
 
       if (since >= until) {
         throw new Error('since must be earlier than until')
@@ -1366,10 +1372,12 @@ export default function registerMonitorEndpoints(server: Server, ctx: AppContext
       const postEventTime = contentTime ? effectiveContentTimeSql('p', contractVersion) : sql`p."createdAt"`
       const engagementWindowTime = validityCohort ? sql`e."indexedAt"` : engagementEventTime
       const postWindowTime = validityCohort ? sql`p."indexedAt"` : postEventTime
-      const engagementStatus = responseSource
-        ? sql`'legacy_unknown'`
-        : sql`e.content_time_status`
-      const postStatus = responseSource ? sql`'legacy_unknown'` : sql`p.content_time_status`
+      const eventStatus = (alias: string) => {
+        if (responseSource) return sql`'legacy_unknown'`
+        return contentTime ? contentTimeStatusSql(alias) : sql.ref(`${alias}.content_time_status`)
+      }
+      const engagementStatus = eventStatus('e')
+      const postStatus = eventStatus('p')
       const engagementValidator = responseSource ? sql`NULL` : sql`e.content_time_validator_version`
       const postValidator = responseSource ? sql`NULL` : sql`p.content_time_validator_version`
       const engagementProjection = sql`NULL`
@@ -1384,12 +1392,14 @@ export default function registerMonitorEndpoints(server: Server, ctx: AppContext
       const postEligible = !contentTime || validityCohort
         ? sql<boolean>`true`
         : contentTimeSupportedSql('p', contractVersion)
+      const engagementTimestamp = contentTimeTimestampSql(engagementEventTime)
+      const postTimestamp = contentTimeTimestampSql(postEventTime)
       const engagementWindowFilter = validityCohort || !contentTime
         ? sql<boolean>`${engagementWindowTime} >= ${since} AND ${engagementWindowTime} < ${until}`
-        : sql<boolean>`(${engagementWindowTime})::timestamptz >= ${since}::timestamptz AND (${engagementWindowTime})::timestamptz < ${until}::timestamptz`
+        : sql<boolean>`${engagementTimestamp} >= ${since}::timestamptz AND ${engagementTimestamp} < ${until}::timestamptz`
       const postWindowFilter = validityCohort || !contentTime
         ? sql<boolean>`${postWindowTime} >= ${since} AND ${postWindowTime} < ${until}`
-        : sql<boolean>`(${postWindowTime})::timestamptz >= ${since}::timestamptz AND (${postWindowTime})::timestamptz < ${until}::timestamptz`
+        : sql<boolean>`${postTimestamp} >= ${since}::timestamptz AND ${postTimestamp} < ${until}::timestamptz`
 
       const baseParts: Array<ReturnType<typeof sql>> = []
 

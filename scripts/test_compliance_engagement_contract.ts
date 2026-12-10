@@ -80,6 +80,9 @@ async function main() {
     const v2EventQuery = queries.find((text) => text.includes('p0.* FROM post p0'))
     check(v2EventQuery !== undefined && v2EventQuery.includes('OFFSET 0'), 'v2 publisher comment query must narrow by publisher before contract filtering')
 
+    response = await fetch(base + query.replace('2026-08-01T00:00:00Z', '0000-01-01T00:00:00Z'), { headers })
+    check(response.status === 400, 'content-time bounds outside the PostgreSQL ISO range must be rejected before the event query')
+
     const { invalidateActiveContentTimeContractCache } = await import('../src/util/content-time')
     invalidateActiveContentTimeContractCache()
     scenario.contract = 'newsflows-content-time/v3'
@@ -127,9 +130,16 @@ async function main() {
     check(queries.some((text) => text.includes("content_time_status = 'source_valid'") && text.includes('content_time_utc')), 'event SQL must enforce valid content time')
     const v3EventQuery = queries.slice(v3QueryStart).find((text) => text.includes('p0.* FROM post p0'))
     check(v3EventQuery !== undefined && v3EventQuery.includes('OFFSET 0'), 'v3 publisher comment query must narrow by publisher before contract filtering')
+    for (const eventQuery of [v2EventQuery, v3EventQuery]) {
+      for (const alias of ['e', 'p']) {
+        const col = `"${alias}"."content_time_utc"`
+        check(eventQuery.includes(`CASE WHEN pg_input_is_valid(${col}, 'timestamptz') THEN ${col}::timestamptz END`), 'both event tables must guard stored timestamps inside the cast expression')
+      }
+    }
     const validityQuery = queries.find((text) => text.includes('FROM candidates'))
     check(validityQuery !== undefined && validityQuery.includes('e."indexedAt"') && validityQuery.includes('p."indexedAt"'), 'validity denominator must use bounded receipt time')
     check(!validityQuery.includes('e."indexedAt")::timestamptz >=') && !validityQuery.includes('p."indexedAt")::timestamptz >='), 'validity receipt-time bounds must not cast indexed columns')
+    check(validityQuery.includes("THEN 'source_invalid'"), 'malformed stored timestamps must count as invalid without dropping rows from the receipt-time cohort')
     check(!validityQuery.includes('created_at_source_raw'), 'future-only v3 must not reconstruct or project historical source times')
     const receiptQuery = queries.find((text) => text.includes('e."createdAt" AS created_at'))
     check(receiptQuery !== undefined && receiptQuery.includes('p."createdAt" AS created_at'), 'transitional export must query receipt time')

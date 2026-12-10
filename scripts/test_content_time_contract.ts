@@ -51,6 +51,17 @@ for (const [raw, reason] of [
   check(result.legacy_created_at === receipt, `${reason} may retain only the legacy receipt fallback`)
 }
 
+for (const version of [CONTENT_TIME_VALIDATOR_VERSION_V2, CONTENT_TIME_VALIDATOR_VERSION_V3]) {
+  for (const raw of ['-000001-01-01T00:00:00.000Z', '0000-01-01T00:00:00.000Z', '+010000-01-01T00:00:00.000Z']) {
+    const invalid = validateContentTime(raw, receipt, version)
+    check(invalid.content_time_status === 'source_invalid', 'unrepresentable years cannot become valid PostgreSQL content time')
+    check(invalid.content_time_utc === null && invalid.content_time_clamp_reason === 'unparseable', 'unrepresentable years retain no canonical content time')
+    check(invalid.created_at_source_raw.toString('utf8') === raw, 'rejected timestamps preserve source bytes')
+    check(invalid.legacy_created_at === receipt, 'rejected timestamps retain the normal legacy receipt fallback')
+  }
+  check(validateContentTime('0001-01-01T00:00:00Z', receipt, version).content_time_status === 'source_valid', 'year one is representable')
+}
+
 // --- v3 tests ---
 const v3ValidPast = validateContentTime('2026-08-02T12:00:00+00:00', receipt, CONTENT_TIME_VALIDATOR_VERSION_V3)
 check(v3ValidPast.content_time_status === 'source_valid', 'v3 valid past source must be accepted')
