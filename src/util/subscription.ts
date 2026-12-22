@@ -13,6 +13,24 @@ import {
 } from '../lexicon/types/com/atproto/sync/subscribeRepos'
 import { Database } from '../db'
 
+/**
+ * A relay frame whose CAR block payload cannot be decoded.
+ *
+ * `readCar()` walks the payload section by section and throws the moment a section header is
+ * malformed -- "Invalid CAR section (zero length)", from @atproto/repo's readBlockHead.
+ *
+ * That throw is raised inside the `for await` body in run(), so uncaught it ends the
+ * iteration, which closes the websocket. run() then reconnects from the cursor in
+ * `sub_state` -- and the relay answers with the same bytes. For ever. On 2026-09-21T05:03Z
+ * one such frame stopped ingestion for 25 hours, for every country, posts and engagement
+ * alike, while every health check stayed green: the ranker kept completing on schedule, and
+ * kept ranking a frozen corpus.
+ *
+ * It gets its own class rather than a match on err.message so the consumer can skip EXACTLY
+ * this failure. A blanket catch around handleEvent would be worse than the crash loop: a
+ * database outage would then march the cursor past events that were never stored, turning a
+ * loud, visible failure into silent and unbounded data loss.
+ */
 export class MalformedFrameError extends Error {
   constructor(public readonly seq: number | undefined, public readonly reason: unknown) {
     super(`malformed CAR payload${seq !== undefined ? ` in repo event seq=${seq}` : ''}: ` +
@@ -100,14 +118,19 @@ export abstract class FirehoseSubscriptionBase {
         try {
           await this.handleEvent(evt)
         } catch (err) {
-          // A database or application error must reconnect without advancing the cursor.
+          // Only a decode failure is survivable. Everything else -- a database outage above
+          // all -- must still surface as a reconnect, because skipping those would advance
+          // the cursor past events we never wrote.
           if (!(err instanceof MalformedFrameError)) throw err
           this.malformedFrames += 1
           const seq = isCommit(evt) ? evt.seq : undefined
           console.error(`[${this.service}] skipped malformed frame` +
             (seq !== undefined ? ` seq=${seq}` : '') +
             ` (${this.malformedFrames} skipped since start): ${err.message}`)
-          // Persist immediately so a restart before the next checkpoint can resume.
+          // Persist NOW rather than waiting for the `seq % 20 === 0` boundary below. If the
+          // process died before that boundary, the stored cursor would still point at or
+          // before the poison frame and the crash loop would resume on restart. Skipping is
+          // idempotent, so whether the relay treats the cursor as inclusive does not matter.
           if (seq !== undefined) {
             try {
               await this.updateCursor(seq)
@@ -115,6 +138,7 @@ export abstract class FirehoseSubscriptionBase {
               console.error(`[${this.service}] could not persist cursor past malformed frame seq=${seq}`, cursorErr)
             }
           }
+          // A burst of bad frames is progress, not a stall: keep the idle watchdog quiet.
           this.lastProgressMs = Date.now()
           continue
         }
@@ -214,6 +238,9 @@ export abstract class FirehoseSubscriptionBase {
 }
 
 export const getOpsByType = async (evt: Commit): Promise<OperationsByType> => {
+  // Scope the rescue to the CAR decode. Anything that throws after this point -- our own
+  // mapping below, the database writes in FirehoseSubscription.handleEvent -- keeps its
+  // current loud behaviour and still takes the subscription down, which is what we want.
   let car: Awaited<ReturnType<typeof readCar>>
   try {
     car = await readCar(evt.blocks)
@@ -237,7 +264,8 @@ export const getOpsByType = async (evt: Commit): Promise<OperationsByType> => {
       if (!op.cid) continue
       const recordBytes = car.blocks.get(op.cid)
       if (!recordBytes) continue
-      // Other operations in this commit are independent of this record.
+      // One unreadable block must not cost the whole commit: the other ops in this event
+      // decode independently of it.
       let record: ReturnType<typeof cborToLexRecord>
       try {
         record = cborToLexRecord(recordBytes)

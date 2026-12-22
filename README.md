@@ -236,6 +236,24 @@ in the BSKY root `host_topology.yml`; feedgen production deploys follow
 
 ## Fork changelog (pmmendoza)
 
+- **2026-09-22** — Survive a malformed relay frame instead of looping on it.
+  One CAR frame with a zero-length section threw out of the `for await` body in
+  `FirehoseSubscriptionBase.run()`, which closed the websocket; the consumer
+  reconnected from the stored cursor, was handed the same bytes, and looped.
+  `getOpsByType()` now wraps `readCar()` and raises `MalformedFrameError`, and
+  the consumer skips that error and only that error — a database outage still
+  reconnects without advancing the cursor, because skipping those would march
+  past events that were never stored. The cursor is persisted on the spot
+  rather than at the next `seq % 20 === 0` boundary, so a restart cannot resume
+  the loop, and `lastProgressMs` is reset so a burst of bad frames does not
+  trip the idle watchdog (deployed 2026-09-22 from branch
+  `hotfix/firehose-malformed-frame`, commit `0389764`; brought into the repo as
+  `376c76f`).
+- **Impact** — 2026-09-21T05:03Z one such frame stopped ingestion for 25 hours
+  across every country, posts and engagement alike, while every health check
+  stayed green: the ranker kept completing on schedule and kept ranking a
+  frozen corpus. The checks tested liveness, not progress.
+
 - **2026-06-19** — Add feedgen-owned `feedgen-serving-no-archive` rehearsal
   profile artifacts for the first incremental rebuild runtime proof. The profile
   uses a disposable Postgres schema/seed, catalog-driven chronological serving,
